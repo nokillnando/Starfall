@@ -342,8 +342,11 @@ CONFIG.ENGINE_CFG = {
     PhysicalIdle       = true,   -- Opt-in bounded idle torque controller & engine stalling (false preserves legacy idleRPM floor)
     IdleControllerGain = 0.0018, -- Proportional idle torque gain per RPM of droop below idleRPM (when PhysicalIdle = true)
     IdleMaxTorqueFrac  = 0.28,   -- Max fraction of idle torque curve the idle controller can add above self-sustain (0..0.75)
-    StallRPM           = 450,    -- RPM below which the engine stalls if held for StallDelay seconds (when PhysicalIdle = true)
-    StallDelay         = 0.35,   -- Seconds below StallRPM before combustion shuts down (ignition stays ON for immediate re-crank)
+    StallRPM                 = 450,   -- RPM below which the engine stalls if held for StallDelay seconds (when PhysicalIdle = true)
+    StallDelay               = 0.35,  -- Seconds below StallRPM before combustion shuts down (ignition stays ON for immediate re-crank)
+    IdleOscillationRPM       = 15,    -- Idle RPM lope / hunting amplitude (±RPM; 0 = flat, 15-35 = light street, 60-140 = cammed/race lope)
+    IdleOscillationFreq      = 2.2,   -- Base idle oscillation frequency in Hz (1.0-1.8 = slow ECU hunt, 2.2-4.5 = cam chop)
+    IdleOscillationRoughness = 0.35,  -- Cycle-to-cycle irregularity (0 = smooth sine, 0.3-0.6 = natural lope, 0.8-1.0 = choppy big-cam/rotary)
 
     -- ------------------------------------------------------------------------
     -- 4.3 Transmission & Gear Ratios
@@ -359,6 +362,10 @@ CONFIG.ENGINE_CFG = {
     SportDownshiftRPM             = 55,
     shiftDelay                    = 0.34,
     DownshiftCooldown             = 1.15,
+    ShiftOscillationStrength      = 0.35,      -- Drivetrain torsional bounce on gear engagement (0 = off, 0.25-0.5 = street/sport, 0.8-1.5 = race dog-box)
+    ShiftOscillationFreq          = 6.0,       -- Driveline torsional natural frequency in Hz (3.5-5.5 = street mounts, 5.5-9.0 = stiff race driveline)
+    ShiftOscillationDamping       = 0.25,      -- Damping ratio (0.14-0.26 = 2-4 crisp race bounces, 0.35-0.55 = subtle single thud)
+    ThrottleShuntScale            = 0.45,      -- Fraction of driveline oscillation excited by sharp on/off throttle stomps in gear (0 = shifts only)
     UphillGradeLogic              = true,      -- Hold lower gears on climbs when the next gear lacks wheel force to pull the slope
     UphillShiftMargin             = 1.20,      -- Required next-gear wheel-force / road-load ratio to allow an uphill upshift (1.0..2.5; higher holds gears longer)
     UphillRedlineHold             = "redline", -- Held climb gear at redline: "redline" (ride rev limiter) | "soft" (smooth ECU governor) | "upshift" (force shift at 97% redline)

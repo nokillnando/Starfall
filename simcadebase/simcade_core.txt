@@ -1776,10 +1776,12 @@ function SimcadeCore.init(CONFIG)
                 physicsCar.eng.manifoldCharge = manifoldState.charge
                 physicsCar.eng.manifoldVacuum = manifoldState.vacuumFrac
                 physicsCar.eng.manifoldPSI = manifoldState.gaugePSI
+                physicsCar.eng.manifoldAbsPSI = manifoldState.absPSI
             else
                 physicsCar.eng.manifoldCharge = nil
                 physicsCar.eng.manifoldVacuum = nil
                 physicsCar.eng.manifoldPSI = inductionBoostPSI
+                physicsCar.eng.manifoldAbsPSI = nil
             end
         end
         -- Suspension forces (using simMass for virtual weight scaling)

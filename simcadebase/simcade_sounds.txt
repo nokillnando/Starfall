@@ -805,7 +805,7 @@ function SimcadeSounds.initClient(cfg)
             setManagedVolPitch(starterSnd, starterBass, engPos, 0, 100, engBassPos, engBassAtten)
         else
             local targetRPM = pred and pred.result.flywheel_rpm or lastAudio.rpm
-            currentRPM = math.max(0, currentRPM + (targetRPM - currentRPM) * math.min(1, ft * 14))
+            currentRPM = math.max(0, currentRPM + (targetRPM - currentRPM) * math.min(1, ft * (pred and 32 or 18)))
             local blendRate = (throttle > lerpedThrottle) and 12 or (SND.Engine_SoundBlendRate or 4)
             lerpedThrottle = lerpedThrottle + (throttle - lerpedThrottle) * math.min(1, ft * blendRate)
 

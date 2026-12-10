@@ -234,6 +234,10 @@ function Chassis:place(x, y, headingRad, gz)
     E.manifoldCharge, E.manifoldVacuum, E.manifoldPSI = nil, nil, 0
     self.stallTimer, self.stallGraceTimer, self.engineStalled = 0, 0, false
     self.cranking, self.catchFlareTimer = false, 0
+    self.drivelineOscW, self.drivelineOscV = 0, 0
+    self._prevShiftGear, self._prevShiftEngaged = 2, false
+    self._shiftFromW, self._shiftPending, self._prevDriveTq, self._shuntTqAvg = nil, false, 0, 0
+    self._baseRpm = c[124]
     local d = self.dt
     d.gear = 2; d.req = 2; d.state = 1; d.clutch = 0; d.last = 0; d.shifting = 0; d.mem = 0; d.grind = nil; d.mode = 0
     self.drv.gear = self.manualBox and 2 or -1; self.drv.reversing = false
@@ -1097,7 +1101,7 @@ function Chassis:post(h, skipForces)
     self:postBody()
     self:postAllWheelsAndSusp(skipForces)
     self:postEngine(h)
-    self:postDrive()
+    self:postDrive(h)
     if self._vphysMode and self.updateSimClutch then self:updateSimClutch(h) end
     self.stepH = h
     self:forces(skipForces)
@@ -1250,6 +1254,7 @@ function Chassis:postSusp(W)
     at[0], at[1], at[2] = r0 + pos[0], r1 + pos[1], r2 + pos[2]
 end
 function Chassis:postEngine(h)
+    self._lastStepTq = self._solvedTq
     self._solvedTq = nil
     local E, c = self.eng, self.c
     local lo = (self.ignitionRunning == false or self.physicalIdle) and 0 or (c[124] * RAD_RPM)
@@ -1337,8 +1342,10 @@ function Chassis:engineOffCoupled()
     if self.classicAuto and not self.manualBox and self.autoRange == 0 then return false end
     return self.manualBox or abs(d.wt or 0) > 5
 end
-function Chassis:postDrive()
+function Chassis:postDrive(h)
     local d, E = self.dt, self.eng
+    local preGear = d.gear
+    local preShifting = d.shifting
     d.wt = self:shaftW()
     local offCoupled = self:engineOffCoupled()
     local st = d.state
@@ -1419,6 +1426,106 @@ function Chassis:postDrive()
         if v > 0 then E.mult = v + 1 end
         if e >= 0.5 then d.qAt = 0; d.q = 0 end
     end
+    -- Torsional driveline oscillation (race dog-box shift bounce & sharp throttle shunt).
+    local oscStrength = self.shiftOscStrength or 0
+    if h and h > 0 then
+        if oscStrength <= 0.001 then
+            self.drivelineOscW = 0
+            self.drivelineOscV = 0
+        else
+            local g = d.gear
+            local tcUnlocked = (self.clutchType == "torque_converter") and not self.tcLocked
+            local coupled = (g ~= 1) and (d.shifting == 0) and (d.state == 2 or d.state == 3)
+                and (self.simClutch or 0) < 0.65 and (self.clutchPedal or 1) > 0.5
+                and (self.grounded or 0) > 0 and self.ignitionRunning ~= false and not tcUnlocked
+            local wn = clamp(self.shiftOscFreq or 6.0, 2.0, 15.0) * 6.283185307179586
+            local zeta = clamp(self.shiftOscDamping or 0.25, 0.08, 0.95)
+            local stepTq = self._lastStepTq or 0
+            local shuntAvg = self._shuntTqAvg
+            if shuntAvg == nil then shuntAvg = stepTq end
+            if preShifting == 0 and d.shifting ~= 0 then
+                self._shiftPending = true
+                self._shiftFromW = E.w
+            elseif g ~= preGear and g ~= 1 then
+                self._shiftPending = true
+                if not self._shiftFromW then self._shiftFromW = E.w end
+            end
+            if coupled then
+                local gearScale = clamp(abs(self:gearRatio(g)) / 1.4, 0.55, 1.85)
+                local simCl = self.simClutch or 0
+                local overloadSlip = self.clutchSlippingOverload == true
+                local newlyEngaged = self._shiftPending or (not self._prevShiftEngaged and g ~= self._prevShiftGear)
+                local targetOscW = 0
+                if newlyEngaged then
+                    local wt = d.wt or E.w
+                    local fromW = self._shiftFromW or E.w
+                    local shiftStep = fromW - wt
+                    local liveMismatch = E.w - wt
+                    local thrNow = clamp((self.drv and self.drv.thr) or 0, 0, 1)
+                    local isDownshift = shiftStep < -5
+                    local loadFactor = isDownshift and max(0.75, 0.40 + 0.60 * thrNow) or (0.40 + 0.60 * thrNow)
+                    -- Slower friction clutch take-up (ClutchEngageTime) and overload slip cushion the engagement shock.
+                    local engageCushion = (self.clutchType == "friction") and (1.0 / (1.0 + (self.clutchEngageTime or 0) * 4.0)) or 1.0
+                    if overloadSlip then engageCushion = engageCushion * 0.45 end
+                    -- Upshifts restore cut torque abruptly; downshifts slam engine speed up against compression.
+                    local torqueCutKick = (not isDownshift and thrNow > 0.20 and abs(shiftStep) > 5) and (thrNow * 12.0) or 0
+                    local effStepW = clamp(shiftStep * 0.22 + liveMismatch * 0.40 + torqueCutKick, -65, 65)
+                    local dampComp = 1.08 + 1.15 * zeta
+                    local impulseW = effStepW * gearScale * loadFactor * oscStrength * engageCushion
+                    self.drivelineOscV = (self.drivelineOscV or 0) - impulseW * wn * dampComp
+                    self._shiftPending = false
+                    self._shiftFromW = nil
+                    shuntAvg = stepTq
+                elseif (self.throttleShuntScale or 0) > 0.001 and d.state == 3 and simCl < 0.20 and not overloadSlip and self._prevShiftEngaged then
+                    local peakTq = self._peakTqKNm or ((self.baseMaxTorqueNm or 260) * 0.001)
+                    local tqDeltaNorm = (stepTq - shuntAvg) / max(0.05, peakTq)
+                    if abs(tqDeltaNorm) > 0.03 then
+                        targetOscW = clamp(tqDeltaNorm, -1.5, 1.5) * 42.0 * gearScale * oscStrength * self.throttleShuntScale
+                    end
+                end
+                shuntAvg = shuntAvg + (stepTq - shuntAvg) * (1.0 - math.exp(-h / 0.08))
+                self._prevShiftGear = g
+                -- Partial clutch slip or torque-capacity overload adds friction damping to the driveline.
+                local effZeta = clamp(zeta + simCl * 1.4 + (overloadSlip and 0.65 or 0), 0.08, 1.5)
+                local oscStep = min(h, 0.005)
+                local nOsc = max(1, ceil(h / oscStep))
+                local oh = h / nOsc
+                local ox, ov = self.drivelineOscW or 0, self.drivelineOscV or 0
+                local wn2 = wn * wn
+                local twoZetaWn = 2.0 * effZeta * wn
+                for _ = 1, nOsc do
+                    ov = ov + (wn2 * (targetOscW - ox) - twoZetaWn * ov) * oh
+                    ox = ox + ov * oh
+                end
+                if abs(ox) < 0.02 and abs(ov) < 0.5 and targetOscW == 0 then ox, ov = 0, 0 end
+                self.drivelineOscW = clamp(ox, -85, 85)
+                self.drivelineOscV = clamp(ov, -85 * wn * 2.5, 85 * wn * 2.5)
+            else
+                if d.shifting ~= 0 or g == 1 or (self.clutchPedal or 1) <= 0.5 then
+                    self._shiftPending = true
+                    if not self._shiftFromW then self._shiftFromW = E.w end
+                end
+                shuntAvg = stepTq
+                local decay = math.exp(-h * 25.0)
+                local ox = (self.drivelineOscW or 0) * decay
+                local ov = (self.drivelineOscV or 0) * decay
+                if abs(ox) < 0.02 and abs(ov) < 0.5 then ox, ov = 0, 0 end
+                self.drivelineOscW = ox
+                self.drivelineOscV = ov
+            end
+            self._shuntTqAvg = shuntAvg
+            self._prevShiftEngaged = coupled
+            self._prevDriveTq = stepTq
+        end
+    end
+end
+local function evalIdleOscWave(now, freq, rough)
+    local phase = now * freq * 6.283185307179586
+    local w1 = sin(phase)
+    if rough <= 0.001 then return w1 end
+    local w2 = sin(phase * 1.6180339887 + 1.1)
+    local w3 = sin(phase * 0.631 + 2.4)
+    return clamp(w1 * (1.0 - 0.38 * rough) + (w2 * 0.58 + w3 * 0.42) * (0.72 * rough), -1.25, 1.25)
 end
 function Chassis:torque()
     local E = self.eng
@@ -1518,22 +1625,50 @@ function Chassis:torque()
     if E.lim then v14 = (v14 < -0.01) and (v14 * 2) or -0.02 end
     local parasitic = (not E.lim and (E.parasiticDragKNm or 0) > 0) and E.parasiticDragKNm or 0
     local idleTq = 0
+    local oscAmp = (self.idleOscRPM or 0) * clamp(1.0 - thrRaw / 0.12, 0, 1)
     if self.physicalIdle and not E.lim and not manualOverRev then
         local idleRPM = self.c[124] or 800
-        if rpm < idleRPM + 150 then
+        local bandHi = max(150, oscAmp * 1.6 + 120)
+        if rpm < idleRPM + bandHi then
             local stallRPM = self.stallRPM or 450
-            local idleBand = clamp((idleRPM + 150 - rpm) / 150, 0, 1)
+            local catchActive = (self.catchFlareTimer or 0) > 0
+            local targetIdle = catchActive and (idleRPM * 1.08) or idleRPM
+            if oscAmp > 0.1 and not catchActive then
+                local wave = evalIdleOscWave(self.now or 0, self.idleOscFreq or 2.2, self.idleOscRoughness or 0.35)
+                local minSafeIdle = max(stallRPM + 120, idleRPM * 0.72)
+                targetIdle = max(minSafeIdle, idleRPM + oscAmp * wave)
+            end
+            local idleBand = clamp((targetIdle + 150 - rpm) / 150, 0, 1)
+            if oscAmp > 0.1 and not catchActive and rpm > targetIdle then
+                local dropRatio = clamp((rpm - targetIdle) / max(30, oscAmp), 0, 1)
+                idleBand = idleBand * (1.0 - dropRatio)
+            end
             local combustEff = clamp((rpm - stallRPM * 0.65) / max(100, idleRPM - stallRPM * 0.65), 0, 1)
-            if (self.catchFlareTimer or 0) > 0 then
+            if catchActive then
                 combustEff = max(combustEff, 0.85)
             end
-            local baseHold = (brakeCurve * brakeFrac + parasitic) * idleBand * combustEff
-            local targetIdle = ((self.catchFlareTimer or 0) > 0) and (idleRPM * 1.08) or idleRPM
+            local baseHold = (brakeCurve * brakeFrac * coastScale + parasitic) * idleBand * combustEff
             local errRPM = max(0, targetIdle - rpm)
             local maxPropTq = baseCurve * (self.idleMaxTorqueFrac or 0.28)
-            local safeSlope = (self.c[127] * 18.0) * RAD_RPM
+            local safeSlope = (self.c[127] * (oscAmp > 0.1 and 28.0 or 18.0)) * RAD_RPM
             local gainSlope = baseCurve * (self.idleControllerGain or 0.0018)
+            if oscAmp > 0.1 then gainSlope = max(gainSlope, safeSlope * 0.85) end
             local propTq = min(maxPropTq, errRPM * min(gainSlope, safeSlope)) * combustEff
+            idleTq = baseHold + propTq
+        end
+    elseif oscAmp > 0.1 and not E.lim and not manualOverRev then
+        local idleRPM = self.c[124] or 800
+        if rpm < idleRPM + oscAmp * 2.2 + 80 then
+            local wave = evalIdleOscWave(self.now or 0, self.idleOscFreq or 2.2, self.idleOscRoughness or 0.35)
+            local targetIdle = idleRPM + oscAmp * (0.5 + 0.5 * wave)
+            local idleBand = clamp((targetIdle + 100 - rpm) / 100, 0, 1)
+            if rpm > targetIdle then
+                idleBand = idleBand * (1.0 - clamp((rpm - targetIdle) / max(25, oscAmp), 0, 1))
+            end
+            local baseHold = (brakeCurve * brakeFrac * coastScale + parasitic) * idleBand
+            local errRPM = max(0, targetIdle - rpm)
+            local safeSlope = (self.c[127] * 28.0) * RAD_RPM
+            local propTq = min(baseCurve * 0.25, errRPM * safeSlope * 0.85)
             idleTq = baseHold + propTq
         end
     end
@@ -2237,13 +2372,16 @@ function Chassis:state(dt)
     self.engaged = d.state == 3 and 1 or 0
     self.clutchTq = d.torque
     local v50 = E.w * RPM
+    local baseRpm = self._baseRpm or self.rpm
     local shifting = d.shifting ~= 0 and d.req > 2
     local v65 = -(shifting and 15 or 2.5) / c[127]
-    if dt > 0 and (v50 - self.rpm) / dt < v65 then
-        local v53 = self.rpm + v65 * dt
+    if dt > 0 and (v50 - baseRpm) / dt < v65 then
+        local v53 = baseRpm + v65 * dt
         if v53 >= v50 then v50 = v53 end
     end
-    self.rpm = self.rpm * 0.44999998807907104 + v50 * 0.550000011920929
+    baseRpm = baseRpm * 0.44999998807907104 + v50 * 0.550000011920929
+    self._baseRpm = baseRpm
+    self.rpm = max(0, baseRpm + (self.drivelineOscW or 0) * RPM)
     self:keepState()
 end
 function Chassis:keepState()
@@ -2285,6 +2423,16 @@ function Chassis:carryFrom(old)
     self.eng.manifoldCharge = old.eng.manifoldCharge
     self.eng.manifoldVacuum = old.eng.manifoldVacuum
     self.eng.manifoldPSI = old.eng.manifoldPSI or 0
+    self.eng.manifoldAbsPSI = old.eng.manifoldAbsPSI
+    self.drivelineOscW = old.drivelineOscW or 0
+    self.drivelineOscV = old.drivelineOscV or 0
+    self._prevShiftGear = old._prevShiftGear or 1
+    self._prevShiftEngaged = old._prevShiftEngaged == true
+    self._shiftFromW = old._shiftFromW
+    self._shiftPending = old._shiftPending == true
+    self._prevDriveTq = old._prevDriveTq or 0
+    self._shuntTqAvg = old._shuntTqAvg or 0
+    self._baseRpm = old._baseRpm or old.rpm
     self.stallTimer = old.stallTimer or 0
     self.stallGraceTimer = old.stallGraceTimer or 0
     self.catchFlareTimer = old.catchFlareTimer or 0
@@ -2391,6 +2539,21 @@ local function initializeVehiclePhysicsBridge(PhysicsApi)
         car.idleMaxTorqueFrac       = clamp(tonumber(engineCfg and engineCfg.IdleMaxTorqueFrac) or (car.isDiesel and 0.50 or 0.28), 0, 0.75)
         car.stallRPM                = clamp(tonumber(engineCfg and engineCfg.StallRPM) or min(450, car.c[124] * 0.55), 150, max(200, car.c[124] - 150))
         car.stallDelay              = clamp(tonumber(engineCfg and engineCfg.StallDelay) or 0.35, 0.05, 3.0)
+        car.idleOscRPM              = clamp(tonumber(engineCfg and engineCfg.IdleOscillationRPM) or 0, 0, 300)
+        car.idleOscFreq             = clamp(tonumber(engineCfg and engineCfg.IdleOscillationFreq) or 2.2, 0.2, 12.0)
+        car.idleOscRoughness        = clamp(tonumber(engineCfg and engineCfg.IdleOscillationRoughness) or 0.35, 0, 1.0)
+        car.shiftOscStrength        = clamp(tonumber(engineCfg and engineCfg.ShiftOscillationStrength) or 0, 0, 2.5)
+        car.shiftOscFreq            = clamp(tonumber(engineCfg and engineCfg.ShiftOscillationFreq) or 6.0, 2.0, 15.0)
+        car.shiftOscDamping         = clamp(tonumber(engineCfg and engineCfg.ShiftOscillationDamping) or 0.25, 0.08, 0.95)
+        car.throttleShuntScale      = clamp(tonumber(engineCfg and engineCfg.ThrottleShuntScale) or 0.35, 0, 2.0)
+        car.drivelineOscW           = 0
+        car.drivelineOscV           = 0
+        car._prevShiftGear          = 2
+        car._prevShiftEngaged       = false
+        car._shiftFromW             = nil
+        car._shiftPending           = false
+        car._prevDriveTq            = 0
+        car._shuntTqAvg             = 0
         car.stallTimer              = 0
         car.stallGraceTimer         = 0
         car.engineStalled           = false
@@ -3475,7 +3638,7 @@ local function initializeVehiclePhysicsBridge(PhysicsApi)
             speed_ms      = self.speed,
             forward_ms    = self.forward,
             rpm           = self.rpm,
-            flywheel_rpm  = self.eng.w * RAD_TO_RPM,
+            flywheel_rpm  = max(0, (self.eng.w + (self.drivelineOscW or 0)) * RAD_TO_RPM),
             gearIndex     = self.dt.gear,
             gearShown     = g,
             gearName      = gName,

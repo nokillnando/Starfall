@@ -4,7 +4,7 @@
 SimcadePrediction = {}
 local P = SimcadePrediction
 -- Change the channel when the packet layout changes so older clients cannot replay it.
-local snapshotChannel = "Simcade_DriveSnapshot_v4"
+local snapshotChannel = "Simcade_DriveSnapshot_v6"
 local gears = {"gear", "req", "state", "want", "shifting", "clutch"}
 local function array(v, scale)
     return {[0] = v.x * scale, v.y * scale, v.z * scale}
@@ -45,6 +45,15 @@ if SERVER then
         net.writeFloat(car.simClutch or 1)
         net.writeFloat(eng.inductionTorqueRatio or 1)
         net.writeFloat(turboRPM)
+        net.writeFloat(eng.manifoldAbsPSI or 0)
+        net.writeFloat(car.now or 0)
+        net.writeFloat(car.drivelineOscW or 0)
+        net.writeFloat(car.drivelineOscV or 0)
+        net.writeInt(clamp(car._prevShiftGear or 1, -128, 127), 8)
+        net.writeBool(car._prevShiftEngaged == true)
+        net.writeBool(car._shiftPending == true)
+        net.writeFloat(car._shiftFromW or 0)
+        net.writeFloat(car._shuntTqAvg or 0)
         local drv = car.drv
         net.writeFloat(drv.u16Deg or 0)
         net.writeFloat(drv.smoothedLat or 0)
@@ -176,10 +185,51 @@ function P.initClient(cfg)
         car.manualBox = net.readBool()
         car.autoRange = net.readUInt(2)
         car.eng.w, car.eng.T, car.simClutch = net.readFloat(), net.readFloat(), net.readFloat()
+        car._baseRpm = car.eng.w * (60 / (2 * math.pi))
         car.eng.inductionTorqueRatio = net.readFloat()
         frame.turbo = {rpm = net.readFloat()}
+        local manifoldAbsPSI = net.readFloat()
+        car.now = net.readFloat()
+        car.drivelineOscW = net.readFloat()
+        car.drivelineOscV = net.readFloat()
+        car._prevShiftGear = net.readInt(8)
+        car._prevShiftEngaged = net.readBool()
+        car._shiftPending = net.readBool()
+        local shiftFromW = net.readFloat()
+        car._shiftFromW = shiftFromW > 0 and shiftFromW or nil
+        car._shuntTqAvg = net.readFloat()
+        car.rpm = math.max(0, car._baseRpm + car.drivelineOscW * (60 / (2 * math.pi)))
         frame.supercharger = {psi = 0, boost = 1.0}
         frame.manifold = (SimcadeEngine and SimcadeEngine.newManifoldState) and SimcadeEngine.newManifoldState(cfg.ENGINE_CFG) or nil
+        if frame.manifold and manifoldAbsPSI > 0 then
+            local atm = SimcadeEngine.resolveAirPressure(cfg.ENGINE_CFG)
+            frame.manifold.absPSI = manifoldAbsPSI
+            frame.manifold.gaugePSI = manifoldAbsPSI - atm
+            if frame.running then
+                local isDiesel = SimcadeEngine.isDiesel and SimcadeEngine.isDiesel(cfg.ENGINE_CFG)
+                if isDiesel then
+                    frame.manifold.vacuumFrac = 0
+                    frame.manifold.charge = 0
+                else
+                    local idleRPM = math.max(400, cfg.ENGINE_CFG.idleRPM or 800)
+                    local redline = math.max(idleRPM + 1500, cfg.ENGINE_CFG.redlineRPM or 7000)
+                    local rpmFrac = math.clamp((car.rpm or 0) / redline, 0, 1)
+                    local baseVacAbs = math.clamp(cfg.ENGINE_CFG.ManifoldIdleAbsPSI or (atm * 0.34), 1.5, atm * 0.85)
+                    local vacFloorAbs = math.max(1.5, baseVacAbs * (1.0 - 0.25 * rpmFrac))
+                    if manifoldAbsPSI <= atm then
+                        frame.manifold.charge = math.clamp((manifoldAbsPSI - vacFloorAbs) / math.max(0.5, atm - vacFloorAbs), 0, 1)
+                        frame.manifold.vacuumFrac = math.clamp((atm - manifoldAbsPSI) / math.max(0.5, atm - vacFloorAbs), 0, 1)
+                    else
+                        frame.manifold.charge = 1.0
+                        frame.manifold.vacuumFrac = 0
+                    end
+                end
+            end
+            car.eng.manifoldAbsPSI = frame.manifold.absPSI
+            car.eng.manifoldCharge = frame.manifold.charge
+            car.eng.manifoldVacuum = frame.manifold.vacuumFrac
+            car.eng.manifoldPSI = frame.manifold.gaugePSI
+        end
         car.drv.u16Deg, car.drv.smoothedLat = net.readFloat(), net.readFloat()
         car.drv.gear, car.drv.reversing = net.readInt(8), net.readBool()
         car.drv.brakeLatch, car.drv.revBrakeLatch = net.readBool(), net.readBool()
