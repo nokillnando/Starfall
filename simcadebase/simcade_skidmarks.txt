@@ -319,9 +319,9 @@ function SimcadeSkidmarks.initClient(cfg)
         holo:setPos(center)
         holo:setAngles(Angle(0, 0, 0))
         holo:setScale(Vector(1, 1, 1))
+        holo:setRenderBounds(minB, maxB)
         holo:setMesh(qMesh)
         holo:setMeshMaterial(mat)
-        holo:setRenderBounds(minB, maxB)
         if shouldTintTexture(sCfg) then
             holo:setColor(col)
         else

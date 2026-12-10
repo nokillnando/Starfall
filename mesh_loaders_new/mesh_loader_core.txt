@@ -1488,6 +1488,60 @@ if CLIENT then
         end
     end
 
+    local function computeHoloRenderBounds(v, scaleVec, activeSwap)
+        local rawBounds = (activeSwap and (activeSwap.RenderBounds or activeSwap.renderBounds))
+            or (v and (v.RenderBounds or v.renderBounds))
+            or (activeConfig and (activeConfig.renderBounds or activeConfig.RenderBounds))
+
+        -- Default / "auto" / true: fit scaled OBJ bounding box (+ padding), fallback to +/-200
+        if rawBounds == nil or rawBounds == true or (type(rawBounds) == "string" and rawBounds:lower() == "auto") then
+            if v and v.meshBounds and v.meshBounds.min and v.meshBounds.max then
+                local bMin = toVector(v.meshBounds.min, nil)
+                local bMax = toVector(v.meshBounds.max, nil)
+                if bMin and bMax then
+                    local s = toVector(scaleVec, Vector(1, 1, 1))
+                    local x1, x2 = bMin[1] * s[1], bMax[1] * s[1]
+                    local y1, y2 = bMin[2] * s[2], bMax[2] * s[2]
+                    local z1, z2 = bMin[3] * s[3], bMax[3] * s[3]
+                    local pad = 4
+                    return Vector(math.min(x1, x2) - pad, math.min(y1, y2) - pad, math.min(z1, z2) - pad),
+                           Vector(math.max(x1, x2) + pad, math.max(y1, y2) + pad, math.max(z1, z2) + pad)
+                end
+            end
+            return Vector(-200, -200, -200), Vector(200, 200, 200)
+        end
+
+        if type(rawBounds) == "number" then
+            local r = math.max(1, math.abs(rawBounds))
+            return Vector(-r, -r, -r), Vector(r, r, r)
+        end
+
+        if type(rawBounds) == "Vector" then
+            local rx = math.max(1, math.abs(rawBounds[1]))
+            local ry = math.max(1, math.abs(rawBounds[2]))
+            local rz = math.max(1, math.abs(rawBounds[3]))
+            return Vector(-rx, -ry, -rz), Vector(rx, ry, rz)
+        end
+
+        if type(rawBounds) == "table" then
+            local tMin = rawBounds.min or rawBounds.mins or (type(rawBounds[1]) ~= "number" and rawBounds[1]) or nil
+            local tMax = rawBounds.max or rawBounds.maxs or (type(rawBounds[2]) ~= "number" and rawBounds[2]) or nil
+            if tMin and tMax then
+                local v1 = toVector(tMin, Vector(-200, -200, -200))
+                local v2 = toVector(tMax, Vector(200, 200, 200))
+                return Vector(math.min(v1[1], v2[1]), math.min(v1[2], v2[2]), math.min(v1[3], v2[3])),
+                       Vector(math.max(v1[1], v2[1]), math.max(v1[2], v2[2]), math.max(v1[3], v2[3]))
+            elseif type(rawBounds[1]) == "number" then
+                local rx = math.max(1, math.abs(rawBounds[1]))
+                local ry = math.max(1, math.abs(rawBounds[2] or rx))
+                local rz = math.max(1, math.abs(rawBounds[3] or rx))
+                return Vector(-rx, -ry, -rz), Vector(rx, ry, rz)
+            end
+        end
+
+        return Vector(-200, -200, -200), Vector(200, 200, 200)
+    end
+
     updateHoloTransforms = function(holo)
         if not isValid(holo) then return end
         local v = holo.MeshConfig
@@ -1518,6 +1572,8 @@ if CLIENT then
         end
         
         holo:setScale(combinedScale)
+        local rbMin, rbMax = computeHoloRenderBounds(v, combinedScale, activeSwap)
+        holo:setRenderBounds(rbMin, rbMax)
         
         if v and v.FixAngles then
             if holo:getParent() ~= targetParent then
@@ -2010,7 +2066,6 @@ if CLIENT then
             holo:setFilterMin(v.LowPolyTexture)
             holo:setMesh(holomesh)
             holo:setMeshMaterial(v.mat)
-            holo:setRenderBounds(Vector(-200), Vector(200))
             holo:setColor(v.ColorAndAlpha or Color(255))
 
             if not v.SuppressEngineLighting == true then

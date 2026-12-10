@@ -32,6 +32,9 @@ NOTES:
     
     
     Changelog:
+        R7:
+         Bug fixes and Cam FOV settings
+         More counter-steer settings
         R4:
          New Boost settings, for when theres only the boosted specs available
          Better climbing gear hold system
@@ -44,7 +47,7 @@ NOTES:
 
 local CONFIG = {}
 -- Advance only after applying the required settings for the new config format.
-CONFIG.SCHEMA_VERSION = 3
+CONFIG.SCHEMA_VERSION = 4
 
 -- ============================================================================
 -- 1. Debug, Telemetry & HUD
@@ -88,10 +91,10 @@ CONFIG.VEHICLE_CFG = {
 }
 
 CONFIG.WHEELS = {
-    { name = "FL", pos = Vector( 47,     28, -1.5), isFront = true,  steer = 1, drive = true, radius = 11, width = 7 },
-    { name = "FR", pos = Vector( 47,    -28, -1.5), isFront = true,  steer = 1, drive = true, radius = 11, width = 7 },
-    { name = "RL", pos = Vector(-46.75,  27, -0.5), isFront = false, steer = 0, drive = true, radius = 11, width = 7 },
-    { name = "RR", pos = Vector(-46.75, -27, -0.5), isFront = false, steer = 0, drive = true, radius = 11, width = 7 },
+    { name = "FL", pos = Vector( 47,     28, -1.5), isFront = true,  radius = 11, width = 7 },
+    { name = "FR", pos = Vector( 47,    -28, -1.5), isFront = true,  radius = 11, width = 7 },
+    { name = "RL", pos = Vector(-46.75,  27, -0.5), isFront = false, radius = 11, width = 7 },
+    { name = "RR", pos = Vector(-46.75, -27, -0.5), isFront = false, radius = 11, width = 7 },
 }
 
 CONFIG.WHEEL_DEFAULTS = {
@@ -195,9 +198,11 @@ CONFIG.STEERING_CFG = {
     ReturnSpeed            = 95, -- Maximum centering rate in degrees per second before drift correction.
     ReturnSpeedAttenuation = 40, -- Higher softens centering at low speeds. 40 reaches full return at about 53 km/h.
 
-    -- Drift key rates and straight-line stability
+    -- Drift key rates, auto-countersteer and straight-line stability
     DriftTurnInMultiplier       = 2.5,  -- Input rate when steering farther into an established drift. 1 is normal.
     DriftCountersteerMultiplier = 3,    -- Input rate when countersteering to catch a drift. 1 is normal.
+    AutoCountersteerMultiplier  = 1.0,  -- Overall strength of automatic slip + gyro countersteer (0 = off, 1 = default, >1 = stronger).
+    AutoCountersteerInputScale  = 0.0,  -- How much auto-countersteer stays active while holding A/D (0 = off while steering, 1 = full like setang).
     yawStabilityAssist          = 0.38, -- Body yaw damping above 8 km/h with steering near center, 3+ wheels grounded and handbrake released. 0 disables it.
 }
 
@@ -657,15 +662,32 @@ CONFIG.CAMERA_CFG = {
     colExtra                = 8,
     fpvOffset               = Vector(-10, 0, 28),
 
+    -- Speed-based FOV scaling (Chase Cam and FPV tuned independently)
+    chaseFOV                 = 90,               -- Base FOV in Chase Cam
+    chaseSpeedFOV            = true,             -- Widen FOV with speed in Chase Cam
+    chaseSpeedFovStartKMH    = 40,               -- Speed (km/h) where Chase Cam FOV starts widening
+    chaseSpeedFovScale       = 0.08,             -- Extra Chase Cam FOV degrees per km/h above start speed
+    chaseSpeedFovMax         = 110,              -- Maximum Chase Cam FOV cap in degrees
+    chaseSpeedFovSmoothing   = 2.0,              -- Chase Cam FOV transition smoothing rate
+    fpvFOV                   = 90,               -- Base FOV in FPV
+    fpvSpeedFOV              = true,             -- Widen FOV with speed in FPV
+    fpvSpeedFovStartKMH      = 30,               -- Speed (km/h) where FPV FOV starts widening
+    fpvSpeedFovScale         = 0.11,             -- Extra FPV FOV degrees per km/h above start speed
+    fpvSpeedFovMax           = 120,              -- Maximum FPV FOV cap in degrees
+    fpvSpeedFovSmoothing     = 1.5,              -- FPV FOV transition smoothing rate
+
     -- Passenger camera (auto-detects constrained/parented passenger seats on Base)
-    passengerCamEnabled     = true,             -- Enable custom camera for passengers (avoids Source cam colliding with body props)
-    passengerDefaultMode    = 1,                -- 0 = Off, 1 = Chase, 2 = FPV (seat-anchored), 3 = Freecam (360° orbit, no auto-recenter)
-    passengerChaseEnabled   = true,
-    passengerFreecamEnabled = true,
-    passengerFpvEnabled     = true,
-    passengerDist           = 190,              -- Initial orbit distance for passenger Freecam (scroll wheel zooms)
-    passengerHeightOffset   = 55,               -- Orbit center height above Base for passenger Chase/Freecam
-    passengerFpvOffset      = Vector(-5, 0, 38), -- Eye offset from passenger seat in FPV
+    passengerCamEnabled      = true,             -- Enable custom camera for passengers (avoids Source cam colliding with body props)
+    passengerDefaultMode     = 1,                -- 0 = Off, 1 = Chase, 2 = FPV (seat-anchored), 3 = Freecam (360° orbit, no auto-recenter)
+    passengerChaseEnabled    = true,
+    passengerFreecamEnabled  = true,
+    passengerFpvEnabled      = true,
+    passengerDist            = 190,              -- Initial orbit distance for passenger Freecam (scroll wheel zooms)
+    passengerHeightOffset    = 55,               -- Orbit center height above Base for passenger Chase/Freecam
+    passengerFpvOffset       = Vector(-5, 0, 38), -- Eye offset from passenger seat in FPV
+    passengerChaseSpeedFOV   = true,             -- Widen FOV with speed in passenger Chase Cam (uses chaseSpeedFov* curve)
+    passengerFpvSpeedFOV     = true,             -- Widen FOV with speed in passenger FPV (uses fpvSpeedFov* curve)
+    passengerFreecamSpeedFOV = false,            -- Widen FOV with speed in passenger Freecam (uses chaseSpeedFov* curve)
 }
 
 -- ============================================================================

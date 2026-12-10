@@ -259,10 +259,15 @@ function SimcadeSounds.initClient(cfg)
     local engineOnSnd, engineOnBass   = nil, false
     local engineOffSnd, engineOffBass = nil, false
     local starterSnd, starterBass     = nil, false
-    local skidSnd, skidBass           = nil, false
-    local rollSnd, rollBass           = nil, false
-    local surfaceSounds               = {}
-    local activeSurfKey               = 67
+    local surfState = {
+        sounds = {},
+        rollKey = 67,
+        skidKey = 67,
+        skidSnd = nil, skidBass = false,
+        rollSnd = nil, rollBass = false,
+        skidVol = 0, skidPitch = 100,
+        rollVol = 0, rollPitch = 100,
+    }
     local globalDownload              = (SND.WebLoadMode == "download") or (SND.DownloadWebSounds == true)
     local useOverheadBass             = (SND.BassAnchorMode ~= "world")
     local bassMinDist                 = math.max(0, tonumber(SND.BassMinDist) or 200)
@@ -303,10 +308,8 @@ function SimcadeSounds.initClient(cfg)
     local lerpedThrottle = 0
     local currentSpeed = 0
     local currentSkid = 0
-    local curSkidVol, curSkidPitch = 0, 100
-    local curRollVol, curRollPitch = 0, 100
     local lastSoundUpdateTime = 0
-    local lastAudio = { rpm = 0, redline = 8000, thr = 0, boost = 0, skid = 0, speed = 0, cranking = false, running = false, surfId = 67 }
+    local lastAudio = { rpm = 0, redline = 8000, thr = 0, boost = 0, skid = 0, speed = 0, cranking = false, running = false, surfId = 67, skidSurfId = 67 }
 
     local onPath      = SND.Engine_SoundOn  or DEFAULT_SOUNDS.on
     local offPath     = SND.Engine_SoundOff or DEFAULT_SOUNDS.off
@@ -536,18 +539,20 @@ function SimcadeSounds.initClient(cfg)
         local hasEngEnt     = net.readBool()
         local engEnt        = hasEngEnt and net.readEntity() or nil
         local hornHeld      = net.readBool()
+        local skidSurfId    = (net.getBitsLeft and net.getBitsLeft() >= 8) and net.readUInt(8) or surfId
 
-        lastAudio.rpm      = rpm
-        lastAudio.redline  = math.max(3000, redline or 8000)
-        lastAudio.thr      = thr
-        lastAudio.boost    = boost
-        lastAudio.skid     = skid
-        lastAudio.speed    = speed
-        lastAudio.cranking = cranking
-        lastAudio.running  = running
-        lastAudio.surfId   = surfId or 1
-        lastAudio.gear     = gear
-        lastAudio.horn     = hornHeld
+        lastAudio.rpm        = rpm
+        lastAudio.redline    = math.max(3000, redline or 8000)
+        lastAudio.thr        = thr
+        lastAudio.boost      = boost
+        lastAudio.skid       = skid
+        lastAudio.speed      = speed
+        lastAudio.cranking   = cranking
+        lastAudio.running    = running
+        lastAudio.surfId     = surfId or 1
+        lastAudio.skidSurfId = skidSurfId or surfId or 1
+        lastAudio.gear       = gear
+        lastAudio.horn       = hornHeld
 
         if ent and ent:isValid() then
             local resolvedEngEnt = (engEnt and engEnt:isValid()) and engEnt or ent
@@ -581,10 +586,13 @@ function SimcadeSounds.initClient(cfg)
             for _, track in pairs(gearWhine.tracks) do
                 updPos(track.snd, track.bass, frameEngBassPos)
             end
-            local activeSurf = surfaceSounds[activeSurfKey]
-            if activeSurf then
-                updPos(activeSurf.skidSnd, activeSurf.skidBass, frameBassPos)
-                updPos(activeSurf.rollSnd, activeSurf.rollBass, frameBassPos)
+            local activeSkidSurf = surfState.sounds[surfState.skidKey]
+            if activeSkidSurf then
+                updPos(activeSkidSurf.skidSnd, activeSkidSurf.skidBass, frameBassPos)
+            end
+            local activeRollSurf = surfState.sounds[surfState.rollKey]
+            if activeRollSurf then
+                updPos(activeRollSurf.rollSnd, activeRollSurf.rollBass, frameBassPos)
             end
         end
         if now < soundTick.due then return end
@@ -609,8 +617,13 @@ function SimcadeSounds.initClient(cfg)
                 stopManagedSound(starterSnd, starterBass)
                 stopManagedSound(soundTick.horn.snd, soundTick.horn.bass)
                 soundTick.horn.snd, soundTick.horn.bass, soundTick.horn.vol = nil, false, 0
-                stopManagedSound(skidSnd, skidBass)
-                stopManagedSound(rollSnd, rollBass)
+                for _, entry in pairs(surfState.sounds) do
+                    stopManagedSound(entry.skidSnd, entry.skidBass)
+                    stopManagedSound(entry.rollSnd, entry.rollBass)
+                end
+                surfState.sounds = {}
+                surfState.skidSnd, surfState.skidBass = nil, false
+                surfState.rollSnd, surfState.rollBass = nil, false
                 baseEnt = pendingBaseEnt
                 soundTick.engineEnt = initEngEnt
                 soundInitStage = 1
@@ -666,13 +679,14 @@ function SimcadeSounds.initClient(cfg)
                 soundInitStage = 8
                 return
             elseif soundInitStage == 8 then
-                skidSnd, skidBass = createLoopSound(baseEnt, skidPath, DEFAULT_SOUNDS.skid, shouldDownloadEntry(defSurf.skid, globalDownload), overheadBass)
+                surfState.skidSnd, surfState.skidBass = createLoopSound(baseEnt, skidPath, DEFAULT_SOUNDS.skid, shouldDownloadEntry(defSurf.skid, globalDownload), overheadBass)
                 soundInitStage = 9
                 return
             else
-                rollSnd, rollBass = createLoopSound(baseEnt, rollPath, DEFAULT_SOUNDS.roll, shouldDownloadEntry(defSurf.roll, globalDownload), overheadBass)
-                surfaceSounds = { [67] = { skidSnd = skidSnd, skidBass = skidBass, rollSnd = rollSnd, rollBass = rollBass } }
-                activeSurfKey = 67
+                surfState.rollSnd, surfState.rollBass = createLoopSound(baseEnt, rollPath, DEFAULT_SOUNDS.roll, shouldDownloadEntry(defSurf.roll, globalDownload), overheadBass)
+                surfState.sounds = { [67] = { skidSnd = surfState.skidSnd, skidBass = surfState.skidBass, rollSnd = surfState.rollSnd, rollBass = surfState.rollBass } }
+                surfState.rollKey = 67
+                surfState.skidKey = 67
                 soundInitStage = 0
                 soundsInitialized = true
             end
@@ -865,32 +879,51 @@ function SimcadeSounds.initClient(cfg)
             end
         end
 
-        local surfId = lastAudio.surfId or 1
-        local targetKey = (surfId > 0) and surfIdToKey(surfId) or activeSurfKey
-        if targetKey ~= activeSurfKey then
-            local prevEntry = surfaceSounds[activeSurfKey]
+        local function getOrCreateSurfEntry(key)
+            local entry = surfState.sounds[key]
+            if not entry then
+                local sCfg = getSurfCfg(key)
+                local sPath = (sCfg.skid and sCfg.skid.sndsource) or skidPath
+                local rPath = (sCfg.roll and sCfg.roll.sndsource) or rollPath
+                local sObj, sB = createLoopSound(baseEnt, sPath, skidPath, shouldDownloadEntry(sCfg.skid, globalDownload), overheadBass)
+                local rObj, rB = createLoopSound(baseEnt, rPath, rollPath, shouldDownloadEntry(sCfg.roll, globalDownload), overheadBass)
+                entry = { skidSnd = sObj, skidBass = sB, rollSnd = rObj, rollBass = rB }
+                surfState.sounds[key] = entry
+            end
+            return entry
+        end
+
+        local rollSurfId = lastAudio.surfId or 1
+        local skidSurfId = lastAudio.skidSurfId or rollSurfId
+        if pred and (pred.skidSurfId or 0) > 0 and (pred.skid or 0) >= (lastAudio.skid or 0) then
+            skidSurfId = pred.skidSurfId
+        end
+
+        local targetRollKey = (rollSurfId > 0) and surfIdToKey(rollSurfId) or surfState.rollKey
+        if targetRollKey ~= surfState.rollKey then
+            local prevEntry = surfState.sounds[surfState.rollKey]
             if prevEntry then
-                setManagedVolPitch(prevEntry.skidSnd, prevEntry.skidBass, basePos, 0, 100, bassPos, bassAtten)
                 setManagedVolPitch(prevEntry.rollSnd, prevEntry.rollBass, basePos, 0, 100, bassPos, bassAtten)
             end
-            activeSurfKey = targetKey
+            surfState.rollKey = targetRollKey
         end
 
-        local surfEntry = surfaceSounds[activeSurfKey]
-        if not surfEntry then
-            local sCfg = getSurfCfg(activeSurfKey)
-            local sPath = (sCfg.skid and sCfg.skid.sndsource) or skidPath
-            local rPath = (sCfg.roll and sCfg.roll.sndsource) or rollPath
-            local sObj, sB = createLoopSound(baseEnt, sPath, skidPath, shouldDownloadEntry(sCfg.skid, globalDownload), overheadBass)
-            local rObj, rB = createLoopSound(baseEnt, rPath, rollPath, shouldDownloadEntry(sCfg.roll, globalDownload), overheadBass)
-            surfEntry = { skidSnd = sObj, skidBass = sB, rollSnd = rObj, rollBass = rB }
-            surfaceSounds[activeSurfKey] = surfEntry
+        local targetSkidKey = (skidSurfId > 0) and surfIdToKey(skidSurfId) or surfState.skidKey
+        if targetSkidKey ~= surfState.skidKey then
+            local prevEntry = surfState.sounds[surfState.skidKey]
+            if prevEntry then
+                setManagedVolPitch(prevEntry.skidSnd, prevEntry.skidBass, basePos, 0, 100, bassPos, bassAtten)
+            end
+            surfState.skidKey = targetSkidKey
         end
 
-        local curSkidSnd, curSkidBass = surfEntry.skidSnd, surfEntry.skidBass
-        local curRollSnd, curRollBass = surfEntry.rollSnd, surfEntry.rollBass
-        local activeCfg = getSurfCfg(activeSurfKey)
-        local isGrounded = (surfId > 0)
+        local skidEntry = getOrCreateSurfEntry(surfState.skidKey)
+        local rollEntry = getOrCreateSurfEntry(surfState.rollKey)
+        local curSkidSnd, curSkidBass = skidEntry.skidSnd, skidEntry.skidBass
+        local curRollSnd, curRollBass = rollEntry.rollSnd, rollEntry.rollBass
+        local activeSkidCfg = getSurfCfg(surfState.skidKey)
+        local activeRollCfg = getSurfCfg(surfState.rollKey)
+        local isGrounded = (rollSurfId > 0) or (skidSurfId > 0)
 
         currentSpeed = currentSpeed + (speed - currentSpeed) * math.min(1, soundDt * 8)
         currentSkid  = currentSkid  + (skid - currentSkid) * math.min(1, soundDt * 10)
@@ -928,7 +961,7 @@ function SimcadeSounds.initClient(cfg)
         end
 
         if curSkidSnd then
-            local skidCfg = activeCfg.skid or {}
+            local skidCfg = activeSkidCfg.skid or {}
             local minSk = skidCfg.minSkid or 0.05
             local maxSk = math.max(minSk + 0.05, skidCfg.maxSkid or 1.0)
             local rawSk = isGrounded and currentSkid or 0
@@ -938,13 +971,13 @@ function SimcadeSounds.initClient(cfg)
             local targetVol = volFrac * (skidCfg.volume or 0.75)
             local pMin, pMax = skidCfg.pitchMin or 0.85, skidCfg.pitchMax or 1.35
             local targetPitch = clamp((pMin + (pMax - pMin) * pitchFrac) * 100, 40, 220)
-            curSkidVol   = curSkidVol   + (targetVol   - curSkidVol)   * outAlpha
-            curSkidPitch = curSkidPitch + (targetPitch - curSkidPitch) * outAlpha
-            setManagedVolPitch(curSkidSnd, curSkidBass, basePos, curSkidVol, curSkidPitch, bassPos, bassAtten)
+            surfState.skidVol   = surfState.skidVol   + (targetVol   - surfState.skidVol)   * outAlpha
+            surfState.skidPitch = surfState.skidPitch + (targetPitch - surfState.skidPitch) * outAlpha
+            setManagedVolPitch(curSkidSnd, curSkidBass, basePos, surfState.skidVol, surfState.skidPitch, bassPos, bassAtten)
         end
 
         if curRollSnd then
-            local rollCfg = activeCfg.roll or {}
+            local rollCfg = activeRollCfg.roll or {}
             local minSpd = rollCfg.minSpeed or 5
             local maxSpd = math.max(minSpd + 10, rollCfg.maxSpeed or 200)
             local curSpd = currentSpeed
@@ -954,9 +987,9 @@ function SimcadeSounds.initClient(cfg)
             local targetVol = (isGrounded and curSpd > minSpd) and (volFrac * (rollCfg.volume or 0.35)) or 0
             local pMin, pMax = rollCfg.pitchMin or 0.65, rollCfg.pitchMax or 1.45
             local targetPitch = clamp((pMin + (pMax - pMin) * pitchFrac) * 100, 40, 220)
-            curRollVol   = curRollVol   + (targetVol   - curRollVol)   * outAlpha
-            curRollPitch = curRollPitch + (targetPitch - curRollPitch) * outAlpha
-            setManagedVolPitch(curRollSnd, curRollBass, basePos, curRollVol, curRollPitch, bassPos, bassAtten)
+            surfState.rollVol   = surfState.rollVol   + (targetVol   - surfState.rollVol)   * outAlpha
+            surfState.rollPitch = surfState.rollPitch + (targetPitch - surfState.rollPitch) * outAlpha
+            setManagedVolPitch(curRollSnd, curRollBass, basePos, surfState.rollVol, surfState.rollPitch, bassPos, bassAtten)
         end
 
         local horn = soundTick.horn
@@ -996,7 +1029,7 @@ function SimcadeSounds.initClient(cfg)
         end
         stopManagedSound(starterSnd, starterBass)
         stopManagedSound(soundTick.horn.snd, soundTick.horn.bass)
-        for _, entry in pairs(surfaceSounds) do
+        for _, entry in pairs(surfState.sounds) do
             stopManagedSound(entry.skidSnd, entry.skidBass)
             stopManagedSound(entry.rollSnd, entry.rollBass)
         end

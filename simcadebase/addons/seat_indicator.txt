@@ -362,9 +362,9 @@ return function(options)
             return
         end
 
+        h:setRenderBounds(Vector(-2, -hw - 2, -hh - 2), Vector(2, hw + 2, hh + 2))
         h:setMesh(labelMesh)
         h:setMeshMaterial(labelMat)
-        h:setRenderBounds(Vector(-2, -hw - 2, -hh - 2), Vector(2, hw + 2, hh + 2))
         h:suppressEngineLighting(true)
         h:setNoDraw(true)
         labelHolo = h

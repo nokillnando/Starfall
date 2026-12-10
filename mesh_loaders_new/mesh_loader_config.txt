@@ -170,7 +170,8 @@ Now that this has been said, go scroll down
     DetailTextureTransform----------Matrix, for moving/rotating the detail texture
     DetailTint----------------------Vector, color tint for the detail texture
     offsetPos = Vector(0, 0, 0)-----As name implies
-    offsetAngle = Angle(0, 0, 0)----Same as above, both are local-able for each mesh entry    
+    offsetAngle = Angle(0, 0, 0)----Same as above, both are local-able for each mesh entry
+    RenderBounds = "auto"-----------Optional per-mesh render bounds override: "auto" (scaled OBJ bounds, fallback ±200), number (e.g. 500), Vector(x,y,z), or { Vector(mins), Vector(maxs) }
     Parent = "Wheel_Front_Left"-----Now you can set wheels and more in a single chip, works as a custom parent for each mesh entry
     FixAngles = { pitch=false, yaw=false, roll=false, invert=false } -- Set axes to lock to AngleFixTarget's world rotation. Use invert=true for mirrored wheels (like right-side calipers).
     AngleFixTarget = "Base"---------Entity input name whose angle is used for FixAngles (defaults to Base)
@@ -536,6 +537,7 @@ local meshName = "Body - Main" --Just the chip name when finished
 local globalScale = Vector(1) -- Scale all meshes added by this amount, or add a scale vector to individual meshes
 local offsetPos = Vector(0, 0, 0) -- Offsets are relative to chip/base
 local offsetAngle = Angle(0, 0, 0)
+local renderBounds = "auto" -- "auto" (fits scaled OBJ bounds, fallback +/-200), number (e.g. 500), Vector(x, y, z), or { Vector(mins), Vector(maxs) }
 local meshSpawnDelay = 0.1 -- Delay in seconds between spawning each mesh, adjust as needed to avoid lag
 local showMeshSpawnProgress = false -- Set to true to show progress in console
 
@@ -570,6 +572,7 @@ local meshes = {
             Flags = {2048},   --be careful of the flags, the order matters as well as the type     
             
             --Parent = "Wheel_Front_Left" --now you can set wheels and more in a single chip
+            --RenderBounds = "auto", -- Optional per-submesh override: "auto", number, Vector, or { Vector(mins), Vector(maxs) }
             --FixAngles = { pitch=false, yaw=false, roll=false },
             --AngleFixTarget = "Base",
             --ColorCommand = "paint_car", -- Enables chat-activated color commands e.g. "!paint_car [color] | [phong tint] | [envmap tint]"
@@ -736,6 +739,7 @@ if _G.MeshLoaderCore then
         globalScale = globalScale,
         offsetPos = offsetPos,
         offsetAngle = offsetAngle,
+        renderBounds = renderBounds,
         meshSpawnDelay = meshSpawnDelay,
         showMeshSpawnProgress = showMeshSpawnProgress,
         debugPrints = debugPrints,

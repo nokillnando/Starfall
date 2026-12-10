@@ -2825,21 +2825,35 @@ function SimcadeCore.init(CONFIG)
         if (now >= nextAudioNetTime or pGear or pBov or pBump > 0 or pDroop > 0 or pHornChanged) then
             queue("audio", 0.24, nextAudioNetTime, function()
                 local dominantMatType = 0
+                local skidMatType = 0
                 if groundedCount > 0 then
-                    local surfCounts = {}
-                    local bestCount = 0
+                    local rollWeights = {}
+                    local skidWeights = {}
+                    local bestRoll, bestSkid = -1, 0
                     dominantMatType = 67
                     for _, w in ipairs(runtimeWheels) do
                         if w.isGrounded then
                             local mt = w.matType or 67
-                            local c = (surfCounts[mt] or 0) + 1
-                            surfCounts[mt] = c
-                            if c > bestCount then
-                                bestCount = c
+                            local W = physicsCar.wheels[w.physicsIndex]
+                            local rimSpd = abs((W and W.w or 0) * (w.radius or 13))
+                            local rw = (rollWeights[mt] or 0) + 1.0 + rimSpd * 0.01
+                            rollWeights[mt] = rw
+                            if rw > bestRoll then
+                                bestRoll = rw
                                 dominantMatType = mt
+                            end
+                            local sk = w.lastTireRes and w.lastTireRes.skid or 0
+                            if sk > 0.02 then
+                                local sw = (skidWeights[mt] or 0) + sk
+                                skidWeights[mt] = sw
+                                if sw > bestSkid then
+                                    bestSkid = sw
+                                    skidMatType = mt
+                                end
                             end
                         end
                     end
+                    if skidMatType == 0 then skidMatType = dominantMatType end
                 end
                 local fl = U.floor
                 net.start("Simcade_AudioSync")
@@ -2862,6 +2876,7 @@ function SimcadeCore.init(CONFIG)
                 net.writeBool(hasEngSoundEnt)
                 if hasEngSoundEnt then net.writeEntity(ctrlState.engineSoundEnt) end
                 net.writeBool(hornHeld)
+                net.writeUInt(clamp(skidMatType, 0, 255), 8)
                 if not sendTelemetry() then return false end
                 nextAudioNetTime = nextDeadline(nextAudioNetTime, (ignRes.running or ignRes.cranking or kmh > 1 or hornHeld) and netInterval or math.max(netInterval, 0.30))
                 ctrlState._pendingSuspBump = 0

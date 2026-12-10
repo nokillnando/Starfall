@@ -156,6 +156,72 @@ function SimcadeCamera.initClient(cfg)
         return base ~= nil and seat ~= nil
     end
 
+    local function updateSpeedFOV(mode, speedUnits, dt, isPassenger)
+        local kmh = speedUnits * 0.09144
+        local baseFOV, maxFOV, enabled, thresh, scale, smoothing, speedVal
+        if mode == 2 then
+            local fpv = CAM.fpv or {}
+            if isPassenger and CAM.passengerFpvSpeedFOV ~= nil then
+                enabled = CAM.passengerFpvSpeedFOV == true
+            elseif fpv.enableFOV ~= nil then
+                enabled = fpv.enableFOV == true
+            elseif CAM.fpvSpeedFOV ~= nil then
+                enabled = CAM.fpvSpeedFOV == true
+            else
+                enabled = true
+            end
+            baseFOV = (isPassenger and CAM.passengerFpvFOV) or fpv.baseFOV or CAM.fpvFOV or 90
+            maxFOV = fpv.maxFOV or CAM.fpvSpeedFovMax or CAM.speedFovMax or 120
+            smoothing = fpv.fovSmoothing or CAM.fpvSpeedFovSmoothing or CAM.speedFovSmoothing or 1.5
+            if fpv.fovSpeedThreshold ~= nil or fpv.fovScale ~= nil then
+                speedVal = speedUnits * 0.05681818
+                thresh = fpv.fovSpeedThreshold or 20
+                scale = fpv.fovScale or 0.18
+            else
+                speedVal = kmh
+                thresh = CAM.fpvSpeedFovStartKMH or CAM.speedFovStartKMH or 32
+                scale = CAM.fpvSpeedFovScale or CAM.speedFovScale or 0.112
+            end
+        elseif mode == 3 then
+            if isPassenger and CAM.passengerFreecamSpeedFOV ~= nil then
+                enabled = CAM.passengerFreecamSpeedFOV == true
+            else
+                enabled = CAM.freecamSpeedFOV == true
+            end
+            baseFOV = (isPassenger and CAM.passengerFreecamFOV) or CAM.freecamFOV or CAM.chaseFOV or 90
+            maxFOV = CAM.freecamSpeedFovMax or CAM.chaseSpeedFovMax or CAM.speedFovMax or 110
+            smoothing = CAM.freecamSpeedFovSmoothing or CAM.chaseSpeedFovSmoothing or CAM.speedFovSmoothing or 2.0
+            speedVal = kmh
+            thresh = CAM.freecamSpeedFovStartKMH or CAM.chaseSpeedFovStartKMH or CAM.speedFovStartKMH or 40
+            scale = CAM.freecamSpeedFovScale or CAM.chaseSpeedFovScale or CAM.speedFovScale or 0.08
+        else
+            if isPassenger and CAM.passengerChaseSpeedFOV ~= nil then
+                enabled = CAM.passengerChaseSpeedFOV == true
+            else
+                enabled = CAM.chaseSpeedFOV == true
+            end
+            baseFOV = (isPassenger and CAM.passengerChaseFOV) or CAM.chaseFOV or 90
+            maxFOV = CAM.chaseSpeedFovMax or CAM.speedFovMax or 110
+            smoothing = CAM.chaseSpeedFovSmoothing or CAM.speedFovSmoothing or 2.0
+            speedVal = kmh
+            thresh = CAM.chaseSpeedFovStartKMH or CAM.speedFovStartKMH or 40
+            scale = CAM.chaseSpeedFovScale or CAM.speedFovScale or 0.08
+        end
+
+        if not enabled then
+            camState.currentFOV = baseFOV
+            return baseFOV
+        end
+
+        local capFOV = math.max(baseFOV, maxFOV)
+        local targetFOV = baseFOV
+        if speedVal > thresh and scale > 0 then
+            targetFOV = math.min(baseFOV + (speedVal - thresh) * scale, capFOV)
+        end
+        camState.currentFOV = math.lerp(clamp(math.max(0.1, smoothing) * dt, 0, 1), camState.currentFOV or baseFOV, targetFOV)
+        return camState.currentFOV
+    end
+
     net.receive("Simcade_CameraSeat", function()
         local base = net.readEntity()
         local seat = net.readEntity()
@@ -170,6 +236,7 @@ function SimcadeCamera.initClient(cfg)
         camState.targetAng = nil
         camState.smoothSeatAng = nil
         camState.trackAng = nil
+        camState.currentFOV = nil
     end)
 
     net.receive("Simcade_CameraMode", function()
@@ -226,6 +293,7 @@ function SimcadeCamera.initClient(cfg)
             camState.initialized = false
             camState.currentAng = nil
             camState.targetAng = nil
+            camState.currentFOV = nil
             return
         end
         if camState.camMode == 0 then return end
@@ -255,7 +323,6 @@ function SimcadeCamera.initClient(cfg)
             local anchorPos = seatEnt:getPos()
             local camPos = anchorPos + fwd * fpvOff.x - right * fpvOff.y + up * fpvOff.z
             local isLocked = (curTime - camState.lastMouseTime) > (CAM.idleTimeout or 2.0)
-            local mph = vel:getLength() * 0.0568
 
             local camAng
             if isLocked or not camState.targetAng then
@@ -325,14 +392,9 @@ function SimcadeCamera.initClient(cfg)
             end
             camState.lastFrameSeatYaw = sAng.y
 
-            local baseFOV = fpv.baseFOV or 90
-            local targetFOV = baseFOV
-            if fpv.enableFOV ~= false and mph > (fpv.fovSpeedThreshold or 20) then
-                targetFOV = math.min(baseFOV + (mph - (fpv.fovSpeedThreshold or 20)) * (fpv.fovScale or 0.18), fpv.maxFOV or 120)
-            end
-            camState.currentFOV = math.lerp(clamp((fpv.fovSmoothing or 1.5) * dt, 0, 1), camState.currentFOV or baseFOV, targetFOV)
+            local viewFOV = updateSpeedFOV(2, vel:getLength(), dt, isPassenger)
 
-            local viewOut = { origin = camPos, angles = camAng, fov = camState.currentFOV, drawviewer = false }
+            local viewOut = { origin = camPos, angles = camAng, fov = viewFOV, drawviewer = false }
             if SimcadeAddons and SimcadeAddons._clientHost then
                 SimcadeAddons._clientHost.runHook("OnCalcView", viewOut, camState)
             end
@@ -368,7 +430,8 @@ function SimcadeCamera.initClient(cfg)
                 end
             end
 
-            return { origin = desiredOrigin, angles = finalCamAng, fov = CAM.chaseFOV or 90, drawviewer = true }
+            local viewFOV = updateSpeedFOV(3, vel:getLength(), dt, isPassenger)
+            return { origin = desiredOrigin, angles = finalCamAng, fov = viewFOV, drawviewer = true }
         end
 
         -- 3rd-Person Chase Camera (Advanced Car Camera V1.8)
@@ -442,6 +505,7 @@ function SimcadeCamera.initClient(cfg)
             end
         end
 
-        return { origin = desiredOrigin, angles = finalCamAng, fov = CAM.chaseFOV or 90, drawviewer = true }
+        local viewFOV = updateSpeedFOV(1, vel:getLength(), dt, isPassenger)
+        return { origin = desiredOrigin, angles = finalCamAng, fov = viewFOV, drawviewer = true }
     end)
 end

@@ -707,9 +707,9 @@ if CLIENT then
         holo:setPos(quadData.center)
         holo:setAngles(Angle())
         holo:setScale(Vector(1))
+        holo:setRenderBounds(quadData.minBounds - Vector(1, 1, 1), quadData.maxBounds + Vector(1, 1, 1))
         holo:setMesh(quadData.mesh)
         holo:setMeshMaterial(mat)
-        holo:setRenderBounds(quadData.minBounds - Vector(1, 1, 1), quadData.maxBounds + Vector(1, 1, 1))
         if tintTexture then
             holo:setColor(Color(
                 math.floor(color.r * shadeMul),

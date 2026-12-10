@@ -187,8 +187,11 @@ function SimcadeSuspension.traceWheelWall(w, mount, up, axle, phys, dt, mass, cf
     local width = w.width * 0.5
     local velHub = phys:getVelocityAtPoint(hub)
     local tx, ty, tz = velHub.x * dt, velHub.y * dt, velHub.z * dt
-    local tDot = tx * ux + ty * uy + tz * uz
-    tx, ty, tz = tx - ux * tDot, ty - uy * tDot, tz - uz * tDot
+    -- Project sweep travel onto the road plane when grounded so body roll/pitch
+    -- at high speed does not aim the wall-height rays downward into low curbs.
+    local travelUp = (w.isGrounded and w.hitNormal and w.hitNormal:dot(up) > 0.55) and w.hitNormal or up
+    local tDot = tx * travelUp.x + ty * travelUp.y + tz * travelUp.z
+    tx, ty, tz = tx - travelUp.x * tDot, ty - travelUp.y * tDot, tz - travelUp.z * tDot
     local start = origin
     local prior = w.wallProbeOrigin
     if prior then
@@ -209,6 +212,29 @@ function SimcadeSuspension.traceWheelWall(w, mount, up, axle, phys, dt, mass, cf
         w.wallProbeOrigin = origin
         return
     end
+    local wallHeight = radius * ratio
+    local stepInset = min(1.5, max(0.35, radius * 0.10))
+    local stepUpClear = wallHeight + 0.5
+    local checkedEntity, checkedNormal, checkedPos, checkedLowStep
+    local function isClimbableCurb(tr, normal)
+        if checkedNormal and checkedEntity == tr.Entity and checkedNormal:dot(normal) > 0.96
+            and abs((tr.HitPos - checkedPos):dot(normal)) < stepInset * 2 then
+            return checkedLowStep
+        end
+        checkedEntity, checkedNormal, checkedPos, checkedLowStep = tr.Entity, normal, tr.HitPos, false
+        local inside = tr.HitPos - normal * stepInset
+        local top = supportTrace(inside + up * stepUpClear, inside - up * radius, filter, 0)
+        if not top or not top.Hit or top.StartSolid then return false end
+        if top.HitNormal:dot(up) <= 0.55 then return false end
+        local outside = tr.HitPos + normal * stepInset
+        local road = supportTrace(outside + up * stepUpClear, outside - up * (radius * 1.5), filter, 0)
+        if not road or not road.Hit or road.StartSolid then return false end
+        local roadAlign = road.HitNormal:dot(up)
+        if roadAlign <= 0.55 then return false end
+        local stepHeight = (top.HitPos - road.HitPos):dot(road.HitNormal) / roadAlign
+        checkedLowStep = stepHeight < wallHeight
+        return checkedLowStep
+    end
     local travel = Vector(tx, ty, tz)
     local best, bestGap, bestNormal, recovering
     local filterTable = type(filter) == "table" and filter or nil
@@ -224,11 +250,13 @@ function SimcadeSuspension.traceWheelWall(w, mount, up, axle, phys, dt, mass, cf
         end
         if tr and tr.Hit and not tr.StartSolid and math.abs(tr.HitNormal:dot(up)) < 0.55 then
             local normal = (tr.HitNormal - up * tr.HitNormal:dot(up)):getNormalized()
-            local gap = (origin - tr.HitPos):dot(normal) - length * math.abs(normal:dot(forward))
-                - width * math.abs(normal:dot(side))
-            if not best or (buried and recovering and gap > bestGap)
-                or (not buried and (recovering or gap < bestGap)) then
-                best, bestGap, bestNormal, recovering = tr, gap, normal, buried
+            if not isClimbableCurb(tr, normal) then
+                local gap = (origin - tr.HitPos):dot(normal) - length * math.abs(normal:dot(forward))
+                    - width * math.abs(normal:dot(side))
+                if not best or (buried and recovering and gap > bestGap)
+                    or (not buried and (recovering or gap < bestGap)) then
+                    best, bestGap, bestNormal, recovering = tr, gap, normal, buried
+                end
             end
         end
     end

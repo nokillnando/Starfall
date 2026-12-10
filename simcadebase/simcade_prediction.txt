@@ -311,16 +311,29 @@ function P.initClient(cfg)
                         return
                     end
                     local skid = 0
+                    local skidSurfId = 0
+                    local skidWeights, bestSkidWeight = {}, 0
                     local tires = {}
                     for i = 0, 3 do
                         local wheel = car.wheels[i]
                         if (frame.loads[i] or 0) > 0 and wheel.contact ~= 0 then
-                            skid = math.max(skid, wheel.skidIntensity or 0)
-                            tires[i] = {skid = math.clamp(wheel.skidIntensity or 0, 0, 1.5), spin = wheel.w or 0}
+                            local ws = wheel.skidIntensity or 0
+                            skid = math.max(skid, ws)
+                            tires[i] = {skid = math.clamp(ws, 0, 1.5), spin = wheel.w or 0}
+                            if ws > 0.02 then
+                                local mt = frame.ground[i] and frame.ground[i].matType or 67
+                                local sw = (skidWeights[mt] or 0) + ws
+                                skidWeights[mt] = sw
+                                if sw > bestSkidWeight then
+                                    bestSkidWeight = sw
+                                    skidSurfId = mt
+                                end
+                            end
                         end
                     end
                     view = {base = base, result = result, time = cmd.time,
-                        skid = math.clamp(skid, 0, 1.5), turboPSI = turbo.psi, roundTrip = frame.roundTrip,
+                        skid = math.clamp(skid, 0, 1.5), skidSurfId = skidSurfId,
+                        turboPSI = turbo.psi, roundTrip = frame.roundTrip,
                         tires = tires, comLocal = frame.comLocal}
                 end
                 if count >= 3 then break end

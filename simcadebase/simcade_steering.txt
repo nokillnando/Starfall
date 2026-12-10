@@ -38,6 +38,8 @@ function SimcadeSteering.updateInput(chassis, input, dt)
     local gyroSpdTh = max(1, sc.GyroSpeedThreshold or 100)
     local gyroMin = sc.GyroMinScale or 0
     local gyroMax = sc.GyroMaxScale or 3
+    local autoCounterMult = max(0, sc.AutoCountersteerMultiplier ~= nil and sc.AutoCountersteerMultiplier or 1.0)
+    local autoCounterInputScale = clamp(sc.AutoCountersteerInputScale or 0.0, 0.0, 1.0)
     local latAlpha = clamp(sc.LateralSmoothAlpha or 0.25, 0.05, 1.0)
     local linBlend = clamp(sc.LinearBlend or 0.3, 0.0, 1.0)
 
@@ -81,7 +83,7 @@ function SimcadeSteering.updateInput(chassis, input, dt)
     local sideFloor = min(highSlipThreshold, 1.2)
     local sideBlend = clamp((abs(smLat) - sideFloor) / max(1, highSlipThreshold), 0, 1)
     local driftBlend = corrScale * rearBlend * speedBlend * sideBlend
-    local countersteerCorrection = ((slipCorr / slipResistance) * dt66 + yawDamp) * driftBlend * stabFactor
+    local countersteerCorrection = ((slipCorr / slipResistance) * dt66 + yawDamp) * driftBlend * stabFactor * autoCounterMult
 
     local rawIn = clamp(input, -1, 1)
     local curvedIn = rawIn * rawIn * rawIn * (1.0 - linBlend) + rawIn * linBlend
@@ -98,10 +100,12 @@ function SimcadeSteering.updateInput(chassis, input, dt)
     local keyRate = 1 + (max(0, driftRate) - 1) * manualBlend
     local speedFraction = min(absFwd / speedEffect, 1)
     local steerStep = curvedIn * steerSpeed * keyRate * stepDt
-    local angleT = clamp(curDeg + steerStep + countersteerCorrection * (1 - abs(rawIn)), -maxAng, maxAng)
+    local countersteerInputFactor = 1 - abs(rawIn) * (1 - autoCounterInputScale)
+    local angleT = clamp(curDeg + steerStep + countersteerCorrection * countersteerInputFactor, -maxAng, maxAng)
     if abs(rawIn) < 0.01 then
         local retScale = clamp(absFwd / retAtten, 0, 1)
-        local retStep = returnSpeed * stepDt * retScale * (1 - driftBlend)
+        local retHold = driftBlend * min(1, autoCounterMult)
+        local retStep = returnSpeed * stepDt * retScale * (1 - retHold)
         if angleT > 0 then
             angleT = max(0, angleT - retStep)
         elseif angleT < 0 then
