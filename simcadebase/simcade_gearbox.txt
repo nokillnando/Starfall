@@ -316,7 +316,7 @@ function SimcadeGearbox.evaluateAutoShift(car, dt)
     local allowRedlineOverride = (not gradeInhibitUpshift) or (redlineMode == "upshift")
     local mustUpshift = (rpmNow >= redline * 0.97) and allowRedlineOverride
     local canClimbUpshift = (not gradeInhibitUpshift) or (mustUpshift and redlineMode == "upshift")
-    if canClimbUpshift and d.gear < topGear and rpmPct >= upPct and thr > 0.05 and not isWheelSpinning then
+    if canClimbUpshift and d.gear < topGear and rpmPct >= upPct and thr > 0.05 and brk <= 0.10 and not isWheelSpinning then
         if mustUpshift or car.lastShiftDir ~= "down" or sinceLastShift >= antiHuntCooldown then
             local nextRatio = math.abs(getRatio(d.gear + 1))
             if nextRatio < 0.01 then nextRatio = curRatio end

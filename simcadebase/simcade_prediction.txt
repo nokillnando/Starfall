@@ -4,7 +4,7 @@
 SimcadePrediction = {}
 local P = SimcadePrediction
 -- Change the channel when the packet layout changes so older clients cannot replay it.
-local snapshotChannel = "Simcade_DriveSnapshot_v3"
+local snapshotChannel = "Simcade_DriveSnapshot_v4"
 local gears = {"gear", "req", "state", "want", "shifting", "clutch"}
 local function array(v, scale)
     return {[0] = v.x * scale, v.y * scale, v.z * scale}
@@ -67,6 +67,17 @@ if SERVER then
         net.writeFloat(dt.want)
         net.writeFloat(dt.shifting)
         net.writeFloat(dt.clutch)
+        local carNow = car.now or 0
+        net.writeUInt(clamp(floor(math.max(0, (car.shiftHoldEnd or 0) - carNow) * 1000 + 0.5), 0, 65535), 16)
+        net.writeUInt(clamp(floor(math.max(0, (car.nextDownshiftTime or 0) - carNow) * 1000 + 0.5), 0, 65535), 16)
+        net.writeUInt(clamp(floor(math.max(0, carNow - (car.lastShiftTime or -10)) * 1000 + 0.5), 0, 65535), 16)
+        local dirCode = car.lastShiftDir == "up" and 1 or (car.lastShiftDir == "down" and 2 or 0)
+        net.writeUInt(dirCode, 2)
+        local awaiting = car._awaitingShiftFinish == true and car._pendingShiftGear ~= nil
+        net.writeBool(awaiting)
+        if awaiting then net.writeInt(clamp(car._pendingShiftGear, -128, 127), 8) end
+        net.writeUInt(clamp(floor((car._upDwell or 0) * 100 + 0.5), 0, 255), 8)
+        net.writeUInt(clamp(floor((car._downDwell or 0) * 100 + 0.5), 0, 255), 8)
         local wheels = car.wheels
         for i = 0, 3 do
             local g = ground[i]
@@ -177,6 +188,18 @@ function P.initClient(cfg)
         car.drv.forwardLaunch, car.drv.forwardHold = net.readBool(), net.readFloat()
         car.frontLockActive, car.rearLockActive, car.allLockActive = net.readBool(), net.readBool(), net.readBool()
         for _, k in ipairs(gears) do car.dt[k] = net.readFloat() end
+        local predNow = car.now or 0
+        car.shiftHoldEnd = predNow + net.readUInt(16) * 0.001
+        car.nextDownshiftTime = predNow + net.readUInt(16) * 0.001
+        car.lastShiftTime = predNow - net.readUInt(16) * 0.001
+        local dirCode = net.readUInt(2)
+        car.lastShiftDir = dirCode == 1 and "up" or (dirCode == 2 and "down" or nil)
+        local awaiting = net.readBool()
+        car._awaitingShiftFinish = awaiting
+        car._pendingShiftGear = awaiting and net.readInt(8) or nil
+        car._pendingShiftCooldown = nil
+        car._upDwell = net.readUInt(8) * 0.01
+        car._downDwell = net.readUInt(8) * 0.01
         if SimcadeVehiclePhysics.T.clutch_dir[car.dt.state] == nil then
             car, frame, view, history = nil, nil, nil, {}
             return

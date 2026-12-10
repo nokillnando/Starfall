@@ -699,10 +699,15 @@ end
 function Chassis:gearRequest(a2, a3in, dt)
     if self._vphysMode and not self.manualBox and SimcadeGearbox and SimcadeGearbox.evaluateAutoShift then
         local d = self.dt
-        if a2 == -1 and d.gear > 1 and d.shifting == 0 then
-            local targetG = SimcadeGearbox.evaluateAutoShift(self, dt)
-            if targetG then
-                d.req = targetG
+        if a2 == -1 and d.gear > 1 then
+            if d.shifting == 0 then
+                local targetG = SimcadeGearbox.evaluateAutoShift(self, dt)
+                if targetG then
+                    d.req = targetG
+                end
+            else
+                self._upDwell = 0
+                self._downDwell = 0
             end
             return a2
         elseif a2 == 0 and self.drv and self.drv.reversing and d.gear <= 0 then
@@ -711,6 +716,9 @@ function Chassis:gearRequest(a2, a3in, dt)
                 if targetG then
                     d.req = targetG
                 end
+            else
+                self._upDwell = 0
+                self._downDwell = 0
             end
             return a2
         end
