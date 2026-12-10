@@ -119,6 +119,7 @@ function SimcadeEffects.initClient(cfg)
 
     local skidEffectExp = math.max(0.05, FX.skidEffectExp or 1)
     local fxThresh = FX.smokeThreshold or 0.14
+    local overrideSurfaceThreshold = FX.overrideSurfaceThreshold ~= false
     local emitInterval = math.max(0.015, FX.emitInterval or 0.025)
     local maxPerBatch = FX.maxParticlesPerBatch or 12
 
@@ -168,7 +169,9 @@ function SimcadeEffects.initClient(cfg)
             if item.rimSpeed < startAt then return false end
             strength = clamp((item.rimSpeed - startAt) / (maxAt - startAt), 0.1, 1.0)
         else
-            local startAt = layerCfg.startAt or fxThresh
+            local startAt = (overrideSurfaceThreshold and FX.smokeThreshold ~= nil)
+                and fxThresh
+                or (layerCfg.startAt or fxThresh)
             local maxAt   = math.max(startAt + 0.05, layerCfg.maxAt or 1.0)
             if item.skid < startAt then return false end
             strength = clamp((item.skid - startAt) / (maxAt - startAt), 0, 1) ^ skidEffectExp
