@@ -448,10 +448,21 @@ function SimcadeCore.init(CONFIG)
 
     local FilterScan = { Active = false, Queue = {}, Seen = {}, Result = {} }
 
+    local function isForeignEntity(ent)
+        if not (isValid(Base) and isValid(ent)) then return false end
+        if not (Base.getOwner and ent.getOwner) then return false end
+        local okB, baseOwner = pcall(Base.getOwner, Base)
+        local okE, entOwner = pcall(ent.getOwner, ent)
+        if okB and okE and isValid(baseOwner) and isValid(entOwner) and entOwner ~= baseOwner then
+            return true
+        end
+        return false
+    end
+
     local function expandFilterEntity(cur, seenMap, queue, outList)
-        if not isValid(cur) then return end
+        if not isValid(cur) or (cur.isPlayer and cur:isPlayer()) then return end
         local okP, parent = pcall(function() return cur:getParent() end)
-        if okP and isValid(parent) and not seenMap[parent] then
+        if okP and isValid(parent) and not seenMap[parent] and not isForeignEntity(parent) then
             seenMap[parent] = true
             outList[#outList + 1] = parent
             queue[#queue + 1] = parent
@@ -460,7 +471,7 @@ function SimcadeCore.init(CONFIG)
             local okC, children = pcall(function() return cur:getChildren() end)
             if okC and type(children) == "table" then
                 for _, child in ipairs(children) do
-                    if isValid(child) and not seenMap[child] then
+                    if isValid(child) and not seenMap[child] and not isForeignEntity(child) then
                         seenMap[child] = true
                         outList[#outList + 1] = child
                         queue[#queue + 1] = child
@@ -473,11 +484,14 @@ function SimcadeCore.init(CONFIG)
             if okCt and type(cons) == "table" then
                 for i = 1, #cons do
                     local c = cons[i]
-                    local other = c and ((c.Ent1 == cur) and c.Ent2 or c.Ent1)
-                    if isValid(other) and not seenMap[other] then
-                        seenMap[other] = true
-                        outList[#outList + 1] = other
-                        queue[#queue + 1] = other
+                    local cType = c and type(c.Type) == "string" and c.Type:lower() or ""
+                    if cType ~= "wire" then
+                        local other = c and ((c.Ent1 == cur) and c.Ent2 or c.Ent1)
+                        if isValid(other) and not seenMap[other] and not isForeignEntity(other) then
+                            seenMap[other] = true
+                            outList[#outList + 1] = other
+                            queue[#queue + 1] = other
+                        end
                     end
                 end
             end
@@ -487,7 +501,7 @@ function SimcadeCore.init(CONFIG)
             local okCon, cons = pcall(getCon, cur)
             if okCon and type(cons) == "table" then
                 for _, ce in pairs(cons) do
-                    if isValid(ce) and not seenMap[ce] then
+                    if isValid(ce) and not seenMap[ce] and not isForeignEntity(ce) then
                         seenMap[ce] = true
                         outList[#outList + 1] = ce
                         queue[#queue + 1] = ce
@@ -539,28 +553,60 @@ function SimcadeCore.init(CONFIG)
         return seed
     end
 
-    local function refreshContraptionMass(entList)
-        if not isValid(Base) or type(entList) ~= "table" then ctrlState._contraptionMass = nil return end
+    local function refreshContraptionMass()
+        if not isValid(Base) then ctrlState._contraptionMass = nil return end
         local ignore = {}
+        for _, e in ipairs(FrontWheelEnts) do if isValid(e) then ignore[e] = true end end
+        for _, e in ipairs(RearWheelEnts)  do if isValid(e) then ignore[e] = true end end
         for _, e in ipairs(ExtraFilterStatic) do if isValid(e) then ignore[e] = true end end
         if type(ExtraFilterSemiDynamic) == "table" then
             for _, e in ipairs(ExtraFilterSemiDynamic) do if isValid(e) then ignore[e] = true end end
         end
+        -- Walk only rigid Weld links starting from Base so NoCollides, ropes,
+        -- winches, trailers (Ballsocket/AdvBallsocket), frozen props, players,
+        -- and ExtraFilter props never inflate suspension supportMass.
+        local seen = { [Base] = true }
+        local queue = { Base }
         local total = 0
-        for i = 1, #entList do
-            local e = entList[i]
-            if isValid(e) and (e == Base or not ignore[e]) and not (e.isPlayer and e:isPlayer()) then
-                local isParented = e ~= Base and e.getParent and isValid(e:getParent())
+        while #queue > 0 do
+            local cur = table.remove(queue, 1)
+            if isValid(cur) then
+                local isParented = cur ~= Base and cur.getParent and isValid(cur:getParent())
                 if not isParented then
-                    local p = e.getPhysicsObject and e:getPhysicsObject()
-                    if isValid(p) and (e == Base or not p.isGravityEnabled or p:isGravityEnabled()) then
-                        total = total + (p:getMass() or 0)
+                    local p = cur.getPhysicsObject and cur:getPhysicsObject()
+                    if isValid(p) then
+                        local mobile = (cur == Base)
+                            or ((not p.isMoveable or p:isMoveable())
+                                and (not p.isMotionEnabled or p:isMotionEnabled())
+                                and (not p.isGravityEnabled or p:isGravityEnabled()))
+                        if mobile then
+                            total = total + (p:getMass() or 0)
+                        end
+                    end
+                end
+                if constraint and constraint.getTable then
+                    local okCt, cons = pcall(constraint.getTable, cur)
+                    if okCt and type(cons) == "table" then
+                        for i = 1, #cons do
+                            local c = cons[i]
+                            if c and type(c.Type) == "string" and c.Type:lower() == "weld" then
+                                local other = (c.Ent1 == cur) and c.Ent2 or c.Ent1
+                                if isValid(other) and not seen[other] and not ignore[other]
+                                    and not isForeignEntity(other)
+                                    and not (other.isPlayer and other:isPlayer())
+                                    and not (other.getClass and other:getClass() == "worldspawn") then
+                                    seen[other] = true
+                                    queue[#queue + 1] = other
+                                end
+                            end
+                        end
                     end
                 end
             end
         end
         ctrlState._contraptionMass = total > 0 and total or nil
     end
+    ctrlState._refreshContraptionMass = refreshContraptionMass
 
     local function isSeatEntity(ent)
         if not isValid(ent) then return false end
@@ -673,7 +719,7 @@ function SimcadeCore.init(CONFIG)
             local cur = table.remove(queue, 1)
             expandFilterEntity(cur, filterSeen, queue, traceFilter)
         end
-        refreshContraptionMass(traceFilter)
+        refreshContraptionMass()
         refreshPassengerSeats(traceFilter)
         ctrlState._filterCount = #traceFilter
         if find and find.allPlayers then
@@ -683,6 +729,7 @@ function SimcadeCore.init(CONFIG)
             end
         end
     end
+    ctrlState._rebuildStaticFilter = rebuildStaticFilter
 
     local function startConstraintRefresh()
         if FilterScan.Active or not isValid(Base) then return end
@@ -721,10 +768,11 @@ function SimcadeCore.init(CONFIG)
             end
             traceFilter = FilterScan.Result
             filterSeen = FilterScan.Seen
-            refreshContraptionMass(traceFilter)
+            refreshContraptionMass()
             refreshPassengerSeats(traceFilter)
         end
     end
+    ctrlState._tickFilterScanner = tickFilterScanner
 
     if timer and timer.create then
         timer.create("Simcade_ConstraintRefresh", math.max(0.25, VEHICLE_CFG.ConstraintRefreshInterval or TIRE_CFG.ConstraintRefreshInterval or 2.0), 0, startConstraintRefresh)
@@ -1199,6 +1247,7 @@ function SimcadeCore.init(CONFIG)
             end
         end
     end
+    ctrlState._printDriverControls = printDriverControls
 
     hook.add("think", "Simcade_PhysicsTick", function()
         if not isValid(Base) then return end
@@ -1254,9 +1303,14 @@ function SimcadeCore.init(CONFIG)
             SimcadeSuspension._countTraces = false
         end
         local physicsMaxSubsteps = (cpuLoadPct > 88) and 1 or ((dt <= 0.035) and 2 or ((cpuLoadPct > maxCPU) and 2 or 3))
-        tickFilterScanner()
+        ctrlState._tickFilterScanner()
 
         if Phys:isAsleep() then Phys:wake() end
+        local baseFrozen = Phys.isMotionEnabled and (not Phys:isMotionEnabled()) or false
+        if ctrlState._baseWasFrozen and not baseFrozen then
+            ctrlState._refreshContraptionMass()
+        end
+        ctrlState._baseWasFrozen = baseFrozen
         local isPhysgunHeld = (Base.isPlayerHolding and Base:isPlayerHolding()) and true or false
         if isPhysgunHeld then
             for _, w in ipairs(runtimeWheels) do w.restAnchor = nil end
@@ -1279,13 +1333,13 @@ function SimcadeCore.init(CONFIG)
             lastHudDriver = Driver
             ctrlState.autoParkHandbrake = false
             ctrlState._netTokens = 3.0
-            rebuildStaticFilter(Driver)
+            ctrlState._rebuildStaticFilter(Driver)
             local hudEnabled, hudError = pcall(enableHud, Driver, true)
             if not hudEnabled then
                 pcall(printConsole, "[Simcade] Could not connect the driver's HUD: " .. tostring(hudError))
             end
             camServerState.sendSeat(Driver, Pod, false, camServerState.camMode or 1)
-            printDriverControls(Driver)
+            ctrlState._printDriverControls(Driver)
         elseif not hasDriver and lastHudDriver ~= nil then
             if isValid(lastHudDriver) and not camServerState.activePassengers[lastHudDriver] then
                 if lastHudDriver == owner() then
@@ -1297,7 +1351,7 @@ function SimcadeCore.init(CONFIG)
                 end
             end
             lastHudDriver = nil
-            rebuildStaticFilter(nil)
+            ctrlState._rebuildStaticFilter(nil)
             local exitMaxKmh = ctrlState._exitHbkMaxKmh
             if exitMaxKmh and exitMaxKmh > 0 then
                 local exitKmh = math.round(Phys:getVelocity():getLength() * 3600 * 0.0000254)
