@@ -2,7 +2,19 @@
 --@name Starfall Mesh Loader UI Module
 --@author [C17] Red Fox
 
-local UIVersion = "2.24"
+local UIVersion = "2.26"
+
+--[[
+
+    Changelog:
+V2.26
+    - Removed Classic 2D (Windowed) Booth mode (~750 lines); Booth now runs exclusively in 3D Workshop mode
+    - Added live EnvMap Contrast, EnvMap Saturation, and EnvMap Fresnel sliders to Tab 1 (Shaders & EnvMap) and Tab 3 (Material & Shaders)
+    - Fixed Hex Code input box typing, blinking cursor display, click hitbox, and keyboard focus handling
+    - Fixed Paint Chunk & Submesh Chunk exports to include Phong/EnvMap multipliers (PhongMult / EnvMapMult) and EnvMap shader values; fixed Match Specular to Diffuse and multiplier slider hit widths
+    - Cleaned up manual float slider typing (rounded to 2 decimal places with trailing zeros stripped; added '.', '-', Delete, and numpad Enter support)
+
+]]--
 
 if CLIENT then
 
@@ -108,6 +120,7 @@ local function toVector(val, fallback)
 end
 
 function _G.MeshLoaderUI.init(ctx)
+    if player() ~= owner() then return end
     local currentChipId = ctx.currentChipId
     local activeConfig = ctx.activeConfig or {}
     local myModuleName = ctx.myModuleName or (activeConfig.meshName or ("Module #" .. currentChipId))
@@ -147,6 +160,7 @@ function _G.MeshLoaderUI.init(ctx)
     local boothDraggingSlider = nil
     local boothHexInput = ""
     local boothHexInputActive = false
+    local lastHexBoxRect = nil
     local boothSliderInputId = nil
     local boothSliderInputVal = ""
     local boothSelectedPreset = 1
@@ -166,7 +180,6 @@ function _G.MeshLoaderUI.init(ctx)
     local cachedDiscoveredMods = nil
 
     -- 3D Workshop Showroom Camera State
-    _G.MeshLoaderBoothViewMode = _G.MeshLoaderBoothViewMode or "workshop"
     _G.MeshLoaderBoothOpen = false
     _G.MeshLoaderActiveBoothChip = nil
     _G.MeshLoaderVehicleCameras = _G.MeshLoaderVehicleCameras or {}
@@ -232,21 +245,15 @@ function _G.MeshLoaderUI.init(ctx)
             local pvx = cs.currentPivot and (cs.currentPivot[1] or cs.currentPivot.x) or (cs.targetPivot and (cs.targetPivot[1] or cs.targetPivot.x) or 0)
             local pvy = cs.currentPivot and (cs.currentPivot[2] or cs.currentPivot.y) or (cs.targetPivot and (cs.targetPivot[2] or cs.targetPivot.y) or 0)
             local pvz = cs.currentPivot and (cs.currentPivot[3] or cs.currentPivot.z) or (cs.targetPivot and (cs.targetPivot[3] or cs.targetPivot.z) or 28)
-            local wx = _G.MeshLoaderBoothWinX or 0
-            local wy = _G.MeshLoaderBoothWinY or 0
             local curTab = boothTab or cs.tab or 1
             cs.tab = curTab
-            local data = string.format("%s;%d;%d;%.2f;%.2f;%.1f;%d;%.2f;%.2f;%.2f",
-                _G.MeshLoaderBoothViewMode or "workshop",
-                math.floor(wx),
-                math.floor(wy),
+            local data = string.format("workshop;0;0;%.2f;%.2f;%.1f;%d;%.2f;%.2f;%.2f",
                 cp, cy, cd,
                 curTab,
                 pvx, pvy, pvz
             )
             file.createDir("mesh_presets")
             file.write("mesh_presets/booth_state.txt", data)
-            file.write("mesh_presets/booth_pos.txt", string.format("%d,%d", math.floor(wx), math.floor(wy)))
         end)
     end
 
@@ -256,17 +263,6 @@ function _G.MeshLoaderUI.init(ctx)
                 local raw = file.read("mesh_presets/booth_state.txt")
                 if raw and raw ~= "" then
                     local parts = string.explode(";", raw)
-                    if #parts >= 1 and (parts[1] == "workshop" or parts[1] == "windowed") then
-                        _G.MeshLoaderBoothViewMode = parts[1]
-                    end
-                    if #parts >= 3 then
-                        local px = tonumber(parts[2])
-                        local py = tonumber(parts[3])
-                        if px and py and px > 0 and py > 0 then
-                            _G.MeshLoaderBoothWinX = px
-                            _G.MeshLoaderBoothWinY = py
-                        end
-                    end
                     local cs = getSharedCamState()
                     if #parts >= 6 then
                         local cp = tonumber(parts[4])
@@ -297,32 +293,9 @@ function _G.MeshLoaderUI.init(ctx)
                     end
                 end
             end
-            if file.exists("mesh_presets/booth_pos.txt") and (not _G.MeshLoaderBoothWinX or not _G.MeshLoaderBoothWinY) then
-                local raw = file.read("mesh_presets/booth_pos.txt")
-                if raw and raw ~= "" then
-                    local comma = raw:find(",")
-                    if comma then
-                        local px = tonumber(raw:sub(1, comma - 1))
-                        local py = tonumber(raw:sub(comma + 1))
-                        if px and py and px > 0 and py > 0 then
-                            _G.MeshLoaderBoothWinX = px
-                            _G.MeshLoaderBoothWinY = py
-                        end
-                    end
-                end
-            end
         end)
-        local scrW, scrH = render.getResolution()
-        if not scrH or scrH == 0 then scrH = 1080 end
-        local hudScale = math.clamp(scrH / 1080, 0.75, 2.0)
-        local winW, winH = math.floor(1040 * hudScale), math.floor(700 * hudScale)
-        if not _G.MeshLoaderBoothWinX or not _G.MeshLoaderBoothWinY then
-            _G.MeshLoaderBoothWinX = math.floor((scrW - winW) / 2)
-            _G.MeshLoaderBoothWinY = math.floor((scrH - winH) / 2)
-        end
     end
     loadGlobalBoothState()
-    local loadSavedBoothPos = loadGlobalBoothState
 
     local setPresetInputActive = function(state)
         local shouldLock = (state == true)
@@ -337,6 +310,7 @@ function _G.MeshLoaderUI.init(ctx)
     end
 
     local focusWorkshopCamera
+    local bindBoothActiveHooks, unbindBoothActiveHooks
     local function setBoothState(active)
         if isBoothActiveOnMe == (active == true) then return end
         isBoothActiveOnMe = (active == true)
@@ -344,11 +318,13 @@ function _G.MeshLoaderUI.init(ctx)
         if isBoothActiveOnMe then
             _G.MeshLoaderActiveBoothChip = currentChipId
             pcall(function() enableHud(nil, true) end)
-            loadSavedBoothPos()
+            loadGlobalBoothState()
             pcall(function() input.enableCursor(true) end)
             pcall(function() input.lockControls(true) end)
             if refreshPresetList then refreshPresetList() end
+            if bindBoothActiveHooks then bindBoothActiveHooks() end
         else
+            if unbindBoothActiveHooks then unbindBoothActiveHooks() end
             saveGlobalBoothState()
             if _G.MeshLoaderActiveBoothChip == currentChipId then
                 _G.MeshLoaderActiveBoothChip = nil
@@ -427,18 +403,12 @@ function _G.MeshLoaderUI.init(ctx)
         end
     end)
 
-    net.receive("syncBoothPos", function()
-        local wx = net.readInt(16)
-        local wy = net.readInt(16)
-        _G.MeshLoaderBoothWinX = wx
-        _G.MeshLoaderBoothWinY = wy
-    end)
-
     if player() == owner() then
         pcall(function() enableHud(nil, true) end)
     end
 
     hook.add("removed", "MeshLoader_CleanupRegistry_" .. currentChipId, function()
+        if unbindBoothActiveHooks then unbindBoothActiveHooks() end
         _G.MeshLoaderRegistry[currentChipId] = nil
         if isBoothActiveOnMe then
             pcall(input.enableCursor, false)
@@ -519,12 +489,12 @@ function _G.MeshLoaderUI.init(ctx)
         if not ok or not replies[1] then setBoothState(true) end
     end
 
-    hook.add("think", "MeshLoader_BoothInputLock_" .. currentChipId, function()
+    local function onBoothThink()
         if not isBoothActiveOnMe or not _G.MeshLoaderBoothOpen then return end
         if not isValid(player()) then return end
         pcall(input.lockControls, true)
         pcall(input.enableCursor, true)
-    end)
+    end
 
     local cachedVehicleGeo = nil
     local lastGeoCalcTime = 0
@@ -929,10 +899,9 @@ function _G.MeshLoaderUI.init(ctx)
         return pins
     end
 
-    -- Camera View Hook for Workshop Mode
-    hook.add("calcview", "MeshLoader_WorkshopCamera_" .. currentChipId, function(pos, angles, fov)
+    -- Camera View Hook for Workshop Mode (bound only while booth is open)
+    local function onBoothCalcView(pos, angles, fov)
         if not _G.MeshLoaderBoothOpen or not isBoothActiveOnMe then return end
-        if _G.MeshLoaderBoothViewMode ~= "workshop" then return end
         
         local rootBase = (isValid(base) and getRootEntity(base)) or (isValid(chip()) and getRootEntity(chip())) or (isValid(base) and base) or chip()
         if not isValid(rootBase) then return end
@@ -977,7 +946,7 @@ function _G.MeshLoaderUI.init(ctx)
             fov = cs.fov or 75,
             drawviewer = true
         }
-    end)
+    end
 
     local function inRect(rx, ry, rw, rh)
         if not rx or not ry or not rw or not rh then return false end
@@ -993,32 +962,23 @@ function _G.MeshLoaderUI.init(ctx)
         if not scrW or scrW == 0 then scrW = 1920 end
         local hudScale = math.clamp(scrH / 1080, 0.75, 1.75)
         
-        local isWorkshop = (_G.MeshLoaderBoothViewMode == "workshop")
-        if isWorkshop then
-            local sideW = math.floor(360 * hudScale)
-            local sideX = 24
-            local sideY = 68
-            local sideH = scrH - 120
-            
-            -- Sidebar bounds
-            if inRect(sideX, sideY, sideW, sideH) then return true end
-            -- Top navigation, module switcher, and header pills
-            if my <= 68 then return true end
-            -- Bottom controls hint bar
-            if my >= scrH - 45 then return true end
-            return false
-        else
-            local winW, winH = math.floor(1040 * hudScale), math.floor(700 * hudScale)
-            local winX = math.clamp(_G.MeshLoaderBoothWinX or math.floor((scrW - winW) / 2), 0, math.max(0, scrW - winW))
-            local winY = math.clamp(_G.MeshLoaderBoothWinY or math.floor((scrH - winH) / 2), 0, math.max(0, scrH - winH))
-            return inRect(winX, winY, winW, winH)
-        end
+        local sideW = math.floor(360 * hudScale)
+        local sideX = 24
+        local sideY = 68
+        local sideH = scrH - 120
+        
+        -- Sidebar bounds
+        if inRect(sideX, sideY, sideW, sideH) then return true end
+        -- Top navigation, module switcher, and header pills
+        if my <= 68 then return true end
+        -- Bottom controls hint bar
+        if my >= scrH - 45 then return true end
+        return false
     end
 
-    -- Mouse Scroll Hook for Zoom (Only active when NOT hovering over UI panels)
-    hook.add("mousewheeled", "MeshLoader_WorkshopZoom_" .. currentChipId, function(delta)
+    -- Mouse Scroll Hook for Zoom (bound only while booth is open)
+    local function onBoothWorkshopZoom(delta)
         if not _G.MeshLoaderBoothOpen or not isBoothActiveOnMe then return end
-        if _G.MeshLoaderBoothViewMode ~= "workshop" then return end
         
         local mx, my = input.getCursorPos()
         if isCursorOverBoothUI(mx, my) then return end
@@ -1026,7 +986,7 @@ function _G.MeshLoaderUI.init(ctx)
         local cs = getSharedCamState()
         cs.targetDist = math.clamp((cs.targetDist or 320) - delta * 25, 45, 550)
         saveGlobalBoothState()
-    end)
+    end
 
     local function applySliderInputValue(id, num)
         if not id or not num then return end
@@ -1084,6 +1044,12 @@ function _G.MeshLoaderUI.init(ctx)
             st.envMapTint = Color(et.r, et.g, math.clamp(math.floor(num), 0, 255), 255)
         elseif id == "envmap_mult" then
             st.envMapMult = math.clamp(num, 0, 50)
+        elseif id == "envmap_contrast" then
+            st.envMapContrast = math.clamp(num, 0, 2)
+        elseif id == "envmap_saturation" then
+            st.envMapSaturation = math.clamp(num, 0, 2)
+        elseif id == "envmap_fresnel" then
+            st.envMapFresnel = math.clamp(num, 0, 1)
         elseif id == "rim_boost" then
             st.rimLightBoost = math.clamp(num, 0, 50)
         elseif id == "rim_exp" then
@@ -1095,7 +1061,7 @@ function _G.MeshLoaderUI.init(ctx)
             for _, v in ipairs((activeReg.config and activeReg.config.meshes) or (activeConfig and activeConfig.meshes) or {}) do
                 if v.ColorCommand and v.ColorCommand:lower() == activeCmdLower then
                     if activeReg.applyColorCommandUpdate then
-                        activeReg.applyColorCommandUpdate(v, st.color, st.phongTint, st.envMapTint, st.phongMult, st.envMapMult, st.phongBoost, st.phongExp, st.rimLightBoost, st.rimLightExp)
+                        activeReg.applyColorCommandUpdate(v, st.color, st.phongTint, st.envMapTint, st.phongMult, st.envMapMult, st.phongBoost, st.phongExp, st.rimLightBoost, st.rimLightExp, st.envMapContrast, st.envMapSaturation, st.envMapFresnel)
                     end
                 end
             end
@@ -1128,6 +1094,9 @@ function _G.MeshLoaderUI.init(ctx)
                 net.writeUInt(math.clamp(math.floor(st.phongExp or 64), 1, 2048), 12)
                 net.writeFloat(st.rimLightBoost or 0.25)
                 net.writeUInt(math.clamp(math.floor(st.rimLightExp or 4), 1, 2048), 12)
+                net.writeFloat(st.envMapContrast ~= nil and st.envMapContrast or 1)
+                net.writeFloat(st.envMapSaturation ~= nil and st.envMapSaturation or 1)
+                net.writeFloat(st.envMapFresnel ~= nil and st.envMapFresnel or 1)
                 net.send()
             end
             return
@@ -1196,29 +1165,52 @@ function _G.MeshLoaderUI.init(ctx)
             elseif id == "sub_phong_r" then
                 local pt = curM.ActivePhongTint or (curM.PhongTint and Color(math.clamp(math.floor(curM.PhongTint[1] * 255), 0, 255), math.clamp(math.floor(curM.PhongTint[2] * 255), 0, 255), math.clamp(math.floor(curM.PhongTint[3] * 255), 0, 255))) or Color(255, 255, 255, 255)
                 curM.ActivePhongTint = Color(math.clamp(math.floor(num), 0, 255), pt.g or 255, pt.b or 255, 255)
+                local pM = curM.ActivePhongMult or 1
+                curM.PhongTint = Vector((curM.ActivePhongTint.r / 255) * pM, (curM.ActivePhongTint.g / 255) * pM, (curM.ActivePhongTint.b / 255) * pM)
             elseif id == "sub_phong_g" then
                 local pt = curM.ActivePhongTint or (curM.PhongTint and Color(math.clamp(math.floor(curM.PhongTint[1] * 255), 0, 255), math.clamp(math.floor(curM.PhongTint[2] * 255), 0, 255), math.clamp(math.floor(curM.PhongTint[3] * 255), 0, 255))) or Color(255, 255, 255, 255)
                 curM.ActivePhongTint = Color(pt.r or 255, math.clamp(math.floor(num), 0, 255), pt.b or 255, 255)
+                local pM = curM.ActivePhongMult or 1
+                curM.PhongTint = Vector((curM.ActivePhongTint.r / 255) * pM, (curM.ActivePhongTint.g / 255) * pM, (curM.ActivePhongTint.b / 255) * pM)
             elseif id == "sub_phong_b" then
                 local pt = curM.ActivePhongTint or (curM.PhongTint and Color(math.clamp(math.floor(curM.PhongTint[1] * 255), 0, 255), math.clamp(math.floor(curM.PhongTint[2] * 255), 0, 255), math.clamp(math.floor(curM.PhongTint[3] * 255), 0, 255))) or Color(255, 255, 255, 255)
                 curM.ActivePhongTint = Color(pt.r or 255, pt.g or 255, math.clamp(math.floor(num), 0, 255), 255)
+                local pM = curM.ActivePhongMult or 1
+                curM.PhongTint = Vector((curM.ActivePhongTint.r / 255) * pM, (curM.ActivePhongTint.g / 255) * pM, (curM.ActivePhongTint.b / 255) * pM)
             elseif id == "sub_phong_mult" then
-                curM.ActivePhongMult = math.clamp(num, 0, 50)
+                local pM = math.clamp(num, 0, 50)
+                curM.ActivePhongMult = pM
+                local pt = curM.ActivePhongTint or Color(255, 255, 255, 255)
+                curM.ActivePhongTint = pt
+                curM.PhongTint = Vector((pt.r / 255) * pM, (pt.g / 255) * pM, (pt.b / 255) * pM)
             elseif id == "sub_envmap_r" then
                 local et = curM.ActiveEnvMapTint or (curM.EnvMapShinyness and Color(math.clamp(math.floor(curM.EnvMapShinyness[1] * 255), 0, 255), math.clamp(math.floor(curM.EnvMapShinyness[2] * 255), 0, 255), math.clamp(math.floor(curM.EnvMapShinyness[3] * 255), 0, 255))) or Color(51, 51, 51, 255)
                 curM.ActiveEnvMapTint = Color(math.clamp(math.floor(num), 0, 255), et.g or 51, et.b or 51, 255)
+                local eM = curM.ActiveEnvMapMult or 1
+                curM.EnvMapShinyness = Vector((curM.ActiveEnvMapTint.r / 255) * eM, (curM.ActiveEnvMapTint.g / 255) * eM, (curM.ActiveEnvMapTint.b / 255) * eM)
             elseif id == "sub_envmap_g" then
                 local et = curM.ActiveEnvMapTint or (curM.EnvMapShinyness and Color(math.clamp(math.floor(curM.EnvMapShinyness[1] * 255), 0, 255), math.clamp(math.floor(curM.EnvMapShinyness[2] * 255), 0, 255), math.clamp(math.floor(curM.EnvMapShinyness[3] * 255), 0, 255))) or Color(51, 51, 51, 255)
                 curM.ActiveEnvMapTint = Color(et.r or 51, math.clamp(math.floor(num), 0, 255), et.b or 51, 255)
+                local eM = curM.ActiveEnvMapMult or 1
+                curM.EnvMapShinyness = Vector((curM.ActiveEnvMapTint.r / 255) * eM, (curM.ActiveEnvMapTint.g / 255) * eM, (curM.ActiveEnvMapTint.b / 255) * eM)
             elseif id == "sub_envmap_b" then
                 local et = curM.ActiveEnvMapTint or (curM.EnvMapShinyness and Color(math.clamp(math.floor(curM.EnvMapShinyness[1] * 255), 0, 255), math.clamp(math.floor(curM.EnvMapShinyness[2] * 255), 0, 255), math.clamp(math.floor(curM.EnvMapShinyness[3] * 255), 0, 255))) or Color(51, 51, 51, 255)
                 curM.ActiveEnvMapTint = Color(et.r or 51, et.g or 51, math.clamp(math.floor(num), 0, 255), 255)
+                local eM = curM.ActiveEnvMapMult or 1
+                curM.EnvMapShinyness = Vector((curM.ActiveEnvMapTint.r / 255) * eM, (curM.ActiveEnvMapTint.g / 255) * eM, (curM.ActiveEnvMapTint.b / 255) * eM)
             elseif id == "sub_envmap_mult" then
-                curM.ActiveEnvMapMult = math.clamp(num, 0, 50)
+                local eM = math.clamp(num, 0, 50)
+                curM.ActiveEnvMapMult = eM
+                local et = curM.ActiveEnvMapTint or Color(51, 51, 51, 255)
+                curM.ActiveEnvMapTint = et
+                curM.EnvMapShinyness = Vector((et.r / 255) * eM, (et.g / 255) * eM, (et.b / 255) * eM)
             elseif id == "sub_pb" then curM.PhongBoost = math.clamp(num, 0, 50)
             elseif id == "sub_pe" then curM.PhongExp = math.clamp(math.floor(num), 1, 2048)
             elseif id == "sub_rb" then curM.RimLightBoost = math.clamp(num, 0, 50)
             elseif id == "sub_re" then curM.RimLightExp = math.clamp(math.floor(num), 1, 512)
+            elseif id == "sub_ec" then curM.EnvMapContrast = math.clamp(num, 0, 2)
+            elseif id == "sub_es" then curM.EnvMapSaturation = math.clamp(num, 0, 2)
+            elseif id == "sub_ef" then curM.EnvMapFresnel = math.clamp(num, 0, 1)
             end
 
             for _, holo in ipairs(activeReg.spawnedHolograms or {}) do
@@ -1239,9 +1231,9 @@ function _G.MeshLoaderUI.init(ctx)
     end
 
     -- =========================================================================
-    -- UNIFIED BOOTH HUD RENDERER (Single Master Hook)
+    -- UNIFIED BOOTH HUD RENDERER (Single Master Hook, bound only while open)
     -- =========================================================================
-    hook.add("drawhud", "MeshLoader_UnifiedBoothHUD_" .. currentChipId, function()
+    local function onBoothDrawHUD()
         if not _G.MeshLoaderBoothOpen or not isBoothActiveOnMe then return end
         if player() ~= owner() then return end
         
@@ -1252,7 +1244,6 @@ function _G.MeshLoaderUI.init(ctx)
             local scrW, scrH = render.getResolution()
             if not scrH or scrH == 0 then scrH = 1080 end
             local hudScale = math.clamp(scrH / 1080, 0.75, 2.0)
-            local winW, winH = math.floor(1040 * hudScale), math.floor(700 * hudScale)
             
             local fBoothTitle = getSafeFont("Roboto", math.floor(22 * hudScale), 700, true, "Trebuchet24")
             local fBoothTab   = getSafeFont("Roboto", math.floor(16 * hudScale), 700, true, "Trebuchet18")
@@ -1260,14 +1251,6 @@ function _G.MeshLoaderUI.init(ctx)
             local fBoothSmall = getSafeFont("Roboto", math.floor(14 * hudScale), 500, true, "DermaDefault")
             local fBoothMono  = getSafeFont("Consolas", math.floor(14 * hudScale), 600, true, "DermaDefault")
             
-            if not _G.MeshLoaderBoothWinX or not _G.MeshLoaderBoothWinY then
-                _G.MeshLoaderBoothWinX = math.floor((scrW - winW) / 2)
-                _G.MeshLoaderBoothWinY = math.floor((scrH - winH) / 2)
-            end
-            _G.MeshLoaderBoothWinX = math.clamp(_G.MeshLoaderBoothWinX, 0, math.max(0, scrW - winW))
-            _G.MeshLoaderBoothWinY = math.clamp(_G.MeshLoaderBoothWinY, 0, math.max(0, scrH - winH))
-            
-            local winX, winY = _G.MeshLoaderBoothWinX, _G.MeshLoaderBoothWinY
             local mx, my = input.getCursorPos()
 
             local function safeIsMouseDown(btn)
@@ -1281,22 +1264,6 @@ function _G.MeshLoaderUI.init(ctx)
             local isLMBDown = safeIsMouseDown(107) or (MOUSE and type(MOUSE.LEFT) == "number" and safeIsMouseDown(MOUSE.LEFT)) or (MOUSE and type(MOUSE.MOUSE1) == "number" and safeIsMouseDown(MOUSE.MOUSE1))
             local isRMBDown = safeIsMouseDown(108) or (MOUSE and type(MOUSE.RIGHT) == "number" and safeIsMouseDown(MOUSE.RIGHT)) or (MOUSE and type(MOUSE.MOUSE2) == "number" and safeIsMouseDown(MOUSE.MOUSE2))
             local isMMBDown = safeIsMouseDown(109) or (MOUSE and type(MOUSE.MIDDLE) == "number" and safeIsMouseDown(MOUSE.MIDDLE)) or (MOUSE and type(MOUSE.MOUSE3) == "number" and safeIsMouseDown(MOUSE.MOUSE3))
-
-            -- Window Dragging Handler
-            if _G.MeshLoaderBoothDragging and isLMBDown then
-                _G.MeshLoaderBoothWinX = math.clamp(mx - (_G.MeshLoaderBoothDragOffX or 0), 0, math.max(0, scrW - winW))
-                _G.MeshLoaderBoothWinY = math.clamp(my - (_G.MeshLoaderBoothDragOffY or 0), 0, math.max(0, scrH - winH))
-                winX, winY = _G.MeshLoaderBoothWinX, _G.MeshLoaderBoothWinY
-            elseif not isLMBDown and _G.MeshLoaderBoothDragging then
-                _G.MeshLoaderBoothDragging = false
-                saveGlobalBoothState()
-                if player() == owner() then
-                    net.start("clientUpdateBoothPos")
-                    net.writeInt(_G.MeshLoaderBoothWinX or winX, 16)
-                    net.writeInt(_G.MeshLoaderBoothWinY or winY, 16)
-                    net.send()
-                end
-            end
 
             -- Live Slider Dragging Release Monitor
             if not isLMBDown and boothDraggingSlider then
@@ -1339,6 +1306,9 @@ function _G.MeshLoaderUI.init(ctx)
                                 net.writeUInt(math.clamp(math.floor(st.phongExp or 64), 1, 2048), 12)
                                 net.writeFloat(st.rimLightBoost or 0.25)
                                 net.writeUInt(math.clamp(math.floor(st.rimLightExp or 4), 1, 2048), 12)
+                                net.writeFloat(st.envMapContrast ~= nil and st.envMapContrast or 1)
+                                net.writeFloat(st.envMapSaturation ~= nil and st.envMapSaturation or 1)
+                                net.writeFloat(st.envMapFresnel ~= nil and st.envMapFresnel or 1)
                                 net.send()
                             end
                         end
@@ -1363,7 +1333,7 @@ function _G.MeshLoaderUI.init(ctx)
             end
 
             local cs = getSharedCamState()
-            if _G.MeshLoaderBoothViewMode == "workshop" and isRMBDown and _G.MeshLoaderBoothOpen then
+            if isRMBDown and _G.MeshLoaderBoothOpen then
                 if not cs.isOrbiting then
                     cs.isOrbiting = true
                     cs.lastMouseX = mx
@@ -1385,7 +1355,7 @@ function _G.MeshLoaderUI.init(ctx)
                 end
             end
 
-            if _G.MeshLoaderBoothViewMode == "workshop" and isMMBDown and _G.MeshLoaderBoothOpen then
+            if isMMBDown and _G.MeshLoaderBoothOpen then
                 if not cs.isPanning then
                     cs.isPanning = true
                     cs.lastPanX = mx
@@ -1407,12 +1377,10 @@ function _G.MeshLoaderUI.init(ctx)
                 end
             end
 
-            local isWorkshop = (_G.MeshLoaderBoothViewMode == "workshop")
             local contentX, contentY, contentW, contentH
             local tabs = { "Paint & Shaders", "Texture Swaps", "Submeshes", "Bodykits & Parts", "Presets" }
             
-            if isWorkshop then
-                -- 1. TOP LEFT: Module Switcher Pills
+            -- 1. TOP LEFT: Module Switcher Pills
                 local allMods = getDiscoveredModules()
                 local modX = 24
                 local modY = 16
@@ -1472,7 +1440,7 @@ function _G.MeshLoaderUI.init(ctx)
                     render.drawSimpleText(tx + (tabW - 4) / 2, pillY + 22, tabName, 1, 1)
                 end
                 
-                -- 3. TOP RIGHT: Window Mode & Exit Controls
+                -- 3. TOP RIGHT: Reset All & Exit Controls
                 local rBtnY = 14
                 local rBtnH = 32
                 local closeW = 32
@@ -1484,19 +1452,8 @@ function _G.MeshLoaderUI.init(ctx)
                 render.setColor(Color(255, 255, 255))
                 render.drawSimpleText(closeX + closeW / 2, rBtnY + rBtnH / 2, "X", 1, 1)
                 
-                local winModeW = 125
-                local winModeX = closeX - winModeW - 8
-                local winModeHov = inRect(winModeX, rBtnY, winModeW, rBtnH)
-                render.setColor(winModeHov and Color(40, 53, 72, 255) or Color(20, 27, 40, 220))
-                render.drawRect(winModeX, rBtnY, winModeW, rBtnH)
-                render.setColor(Color(30, 41, 59, 150))
-                render.drawRect(winModeX, rBtnY, winModeW, 1)
-                render.setFont(fBoothSmall)
-                render.setColor(Color(220, 230, 245))
-                render.drawSimpleText(winModeX + winModeW / 2, rBtnY + rBtnH / 2, "[ ] Window Mode", 1, 1)
-                
                 local resetBtnW = 100
-                local resetBtnX = winModeX - resetBtnW - 8
+                local resetBtnX = closeX - resetBtnW - 8
                 local resetBtnHov = inRect(resetBtnX, rBtnY, resetBtnW, rBtnH)
                 render.setColor(resetBtnHov and Color(220, 38, 38, 255) or Color(20, 27, 40, 220))
                 render.drawRect(resetBtnX, rBtnY, resetBtnW, rBtnH)
@@ -1573,7 +1530,7 @@ function _G.MeshLoaderUI.init(ctx)
                 
                 -- 6. BOTTOM CONTROLS HINT BAR
                 local hintY = scrH - 36
-                local hintW = math.floor(720 * hudScale)
+                local hintW = math.floor(600 * hudScale)
                 local hintX = math.floor((scrW - hintW) / 2)
                 local hintHov = inRect(hintX, hintY, hintW, 28)
                 
@@ -1584,117 +1541,7 @@ function _G.MeshLoaderUI.init(ctx)
                 
                 render.setFont(fBoothSmall)
                 render.setColor(Color(148, 163, 184, 255))
-                render.drawSimpleText(hintX + hintW / 2, hintY + 14, "Look (RMB)  •  Pan (MMB)  •  Zoom (Wheel)  •  [R] Reset Cam  •  Window Mode  •  [X] Exit", 1, 1)
-            else
-                -- CLASSIC 2D WINDOWED MODE
-                render.setColor(Color(10, 14, 22, 252))
-                render.drawRect(winX, winY, winW, winH)
-                
-                render.setColor(Color(30, 41, 59, 255))
-                render.drawRect(winX - 1, winY - 1, winW + 2, 1)
-                render.drawRect(winX - 1, winY + winH, winW + 2, 1)
-                render.drawRect(winX - 1, winY, 1, winH)
-                render.drawRect(winX + winW, winY, 1, winH)
-                
-                render.setColor(Color(14, 165, 233, 255))
-                render.drawRect(winX, winY, winW, 3)
-                
-                render.setFont(fBoothTitle)
-                render.setColor(Color(241, 245, 249, 255))
-                render.drawSimpleText(winX + 20, winY + 20, "STARFALL VEHICLE BOOTH", 0, 1)
-                
-                local wsBtnW = 150
-                local wsBtnX = winX + math.floor(290 * hudScale)
-                local wsBtnHov = inRect(wsBtnX, winY + 8, wsBtnW, 26)
-                render.setColor(wsBtnHov and Color(14, 165, 233, 255) or Color(24, 32, 47, 220))
-                render.drawRect(wsBtnX, winY + 8, wsBtnW, 26)
-                render.setColor(Color(30, 41, 59, 200))
-                render.drawRect(wsBtnX, winY + 8, wsBtnW, 1)
-                render.setFont(fBoothSmall)
-                render.setColor(Color(255, 255, 255))
-                render.drawSimpleText(wsBtnX + wsBtnW / 2, winY + 21, "3D Workshop Mode", 1, 1)
-                
-                local winResetW = 95
-                local winResetX = winX + winW - 40 - winResetW - 8
-                local winResetHov = inRect(winResetX, winY + 8, winResetW, 26)
-                render.setColor(winResetHov and Color(220, 38, 38, 255) or Color(24, 32, 47, 220))
-                render.drawRect(winResetX, winY + 8, winResetW, 26)
-                render.setColor(Color(30, 41, 59, 200))
-                render.drawRect(winResetX, winY + 8, winResetW, 1)
-                render.setFont(fBoothSmall)
-                render.setColor(Color(255, 255, 255))
-                render.drawSimpleText(winResetX + winResetW / 2, winY + 21, "↺ Reset All", 1, 1)
-                
-                local closeX, closeY, closeW, closeH = winX + winW - 40, winY + 8, 30, 30
-                local closeHover = inRect(closeX, closeY, closeW, closeH)
-                render.setColor(closeHover and Color(239, 68, 68, 255) or Color(30, 41, 59, 200))
-                render.drawRect(closeX, closeY, closeW, closeH)
-                render.setFont(fBoothTab)
-                render.setColor(Color(255, 255, 255))
-                render.drawSimpleText(closeX + closeW / 2, closeY + closeH / 2, "X", 1, 1)
-                
-                local allMods = getDiscoveredModules()
-                local navY = winY + 44
-                
-                if #allMods > 1 then
-                    local modX = winX + 20
-                    render.setFont(fBoothMain)
-                    render.setColor(Color(148, 163, 184, 255))
-                    render.drawSimpleText(modX, navY + 12, "Module:", 0, 1)
-                    modX = modX + 75
-                    
-                    for _, mod in ipairs(allMods) do
-                        local isSel = mod.isSelf
-                        local btnW = math.max(90, #mod.name * 8 + 24)
-                        local isHov = inRect(modX, navY, btnW, 26)
-                        
-                        render.setColor(isSel and Color(14, 165, 233, 255) or (isHov and Color(40, 53, 72, 255) or Color(20, 27, 40, 200)))
-                        render.drawRect(modX, navY, btnW, 26)
-                        render.setColor(isSel and Color(255, 255, 255, 200) or Color(30, 41, 59, 150))
-                        render.drawRect(modX, navY, btnW, 1)
-                        
-                        render.setFont(fBoothSmall)
-                        render.setColor(isSel and Color(255, 255, 255) or Color(200, 210, 225))
-                        render.drawSimpleText(modX + btnW / 2, navY + 13, mod.name, 1, 1)
-                        
-                        modX = modX + btnW + 8
-                    end
-                    navY = navY + 34
-                end
-                
-                local tabW = math.floor((winW - 36) / #tabs)
-                for i, tabName in ipairs(tabs) do
-                    local tx = winX + 18 + (i - 1) * tabW
-                    local isActive = (boothTab == i)
-                    local isHover = inRect(tx, navY, tabW - 4, 32)
-                    
-                    if isActive then
-                        render.setColor(Color(14, 165, 233, 255))
-                        render.drawRect(tx, navY, tabW - 4, 32)
-                        render.setColor(Color(255, 255, 255))
-                    else
-                        render.setColor(isHover and Color(30, 41, 59, 255) or Color(20, 27, 40, 200))
-                        render.drawRect(tx, navY, tabW - 4, 32)
-                        render.setColor(isHover and Color(241, 245, 249, 255) or Color(148, 163, 184, 255))
-                    end
-                    
-                    render.setFont(fBoothTab)
-                    render.drawSimpleText(tx + (tabW - 4) / 2, navY + 16, tabName, 1, 1)
-                end
-                
-                contentX = winX + 18
-                contentY = navY + 38
-                contentW = winW - 36
-                contentH = winH - (contentY - winY) - 18
-
-                render.setColor(Color(15, 20, 30, 220))
-                render.drawRect(contentX, contentY, contentW, contentH)
-                render.setColor(Color(30, 41, 59, 180))
-                render.drawRect(contentX - 1, contentY - 1, contentW + 2, 1)
-                render.drawRect(contentX - 1, contentY + contentH, contentW + 2, 1)
-                render.drawRect(contentX - 1, contentY, 1, contentH)
-                render.drawRect(contentX + contentW, contentY, 1, contentH)
-            end
+                render.drawSimpleText(hintX + hintW / 2, hintY + 14, "Look (RMB)  •  Pan (MMB)  •  Zoom (Wheel)  •  [R] Reset Cam  •  [X] Exit", 1, 1)
 
             local function drawSlider(id, lx, ly, lw, label, val, minV, maxV, isFloat, col)
                 render.setFont(fBoothSmall)
@@ -1734,7 +1581,7 @@ function _G.MeshLoaderUI.init(ctx)
                 if boothDraggingSlider == id and isLMBDown then
                     local newFrac = math.clamp((mx - lx) / lw, 0, 1)
                     local newVal = minV + newFrac * (maxV - minV)
-                    return isFloat and newVal or math.floor(newVal + 0.5)
+                    return isFloat and (math.floor(newVal * 100 + 0.5) / 100) or math.floor(newVal + 0.5)
                 end
                 return val
             end
@@ -1777,7 +1624,10 @@ function _G.MeshLoaderUI.init(ctx)
                             phongBoost = def.phongBoost or 1,
                             phongExp = def.phongExp or 64,
                             rimLightBoost = def.rimLightBoost or 0.25,
-                            rimLightExp = def.rimLightExp or 4
+                            rimLightExp = def.rimLightExp or 4,
+                            envMapContrast = def.envMapContrast ~= nil and def.envMapContrast or 1,
+                            envMapSaturation = def.envMapSaturation ~= nil and def.envMapSaturation or 1,
+                            envMapFresnel = def.envMapFresnel ~= nil and def.envMapFresnel or 1
                         }
                     else
                         state = {
@@ -1789,7 +1639,10 @@ function _G.MeshLoaderUI.init(ctx)
                             phongBoost = 1,
                             phongExp = 64,
                             rimLightBoost = 0.25,
-                            rimLightExp = 4
+                            rimLightExp = 4,
+                            envMapContrast = 1,
+                            envMapSaturation = 1,
+                            envMapFresnel = 1
                         }
                     end
                     if activeReg.currentCommandColors then
@@ -1806,9 +1659,8 @@ function _G.MeshLoaderUI.init(ctx)
                 local colX, colY, colW
                 local specX, specY, specW
 
-                if isWorkshop then
-                    local listY = contentY
-                    if #cmdList == 0 then
+                local listY = contentY
+                if #cmdList == 0 then
                         render.setFont(fBoothSmall)
                         render.setColor(Color(245, 158, 11, 255))
                         render.drawSimpleText(contentX, listY + 6, "NO COLOR GROUPS DEFINED", 0, 1)
@@ -1983,54 +1835,6 @@ function _G.MeshLoaderUI.init(ctx)
                         specY = colY
                         specW = colW
                     end
-                else
-                    if #cmdList > 0 then
-                        render.setFont(fBoothMain)
-                        render.setColor(Color(148, 163, 184, 255))
-                        render.drawSimpleText(contentX + 16, contentY + 18, "Color Group:", 0, 1)
-                        
-                        local gX = contentX + 110
-                        for ci, cEntry in ipairs(cmdList) do
-                            local btnW = 110
-                            local isSel = (boothSelectedCmd == ci)
-                            local isHov = inRect(gX, contentY + 6, btnW, 26)
-                            local st = activeReg.currentCommandColors and activeReg.currentCommandColors[cEntry.lower]
-                            local cCol = st and st.color or Color(255, 255, 255)
-                            
-                            render.setColor(isSel and Color(245, 158, 11, 255) or (isHov and Color(40, 53, 72, 255) or Color(20, 26, 38, 255)))
-                            render.drawRect(gX, contentY + 6, btnW, 26)
-                            render.setColor(Color(30, 41, 59, 150))
-                            render.drawRect(gX, contentY + 6, btnW, 1)
-                            
-                            render.setColor(cCol)
-                            render.drawRect(gX + 6, contentY + 10, 14, 18)
-                            render.setColor(Color(255, 255, 255, 150))
-                            render.drawRect(gX + 6, contentY + 10, 14, 1)
-                            render.drawRect(gX + 6, contentY + 27, 14, 1)
-                            render.drawRect(gX + 6, contentY + 10, 1, 18)
-                            render.drawRect(gX + 19, contentY + 10, 1, 18)
-                            
-                            render.setFont(fBoothSmall)
-                            render.setColor(isSel and Color(255, 255, 255) or Color(148, 163, 184, 255))
-                            render.drawSimpleText(gX + 26, contentY + 19, cEntry.name, 0, 1)
-                            
-                            gX = gX + btnW + 8
-                        end
-                    end
-                    
-                    local pad = 16
-                    colX = contentX + pad
-                    colY = contentY + 44
-                    colW = math.floor((contentW - pad * 3) / 2)
-                    specX = colX + colW + pad
-                    specY = colY
-                    specW = colW
-                    
-                    render.setColor(Color(20, 26, 38, 200))
-                    render.drawRect(colX - 6, colY - 6, colW + 12, contentH - 50)
-                    render.setColor(Color(30, 41, 59, 150))
-                    render.drawRect(colX - 6, colY - 6, colW + 12, 1)
-                end
 
                 if #cmdList > 0 then
                     render.setFont(fBoothMain)
@@ -2038,7 +1842,9 @@ function _G.MeshLoaderUI.init(ctx)
                     render.drawSimpleText(colX, colY + 8, "Diffuse Color & Albedo", 0, 1)
                     
                     local hexStr = string.format("%02X%02X%02X", curCol.r, curCol.g, curCol.b)
-                    local hexBoxX, hexBoxY, hexBoxW, hexBoxH = colX + colW - 165, colY, 95, 26
+                    local hexBoxW, hexBoxH = 110, 26
+                    local hexBoxX, hexBoxY = colX + colW - 60 - 10 - hexBoxW, colY
+                    lastHexBoxRect = { x = hexBoxX, y = hexBoxY, w = hexBoxW, h = hexBoxH }
                     local hexHov = inRect(hexBoxX, hexBoxY, hexBoxW, hexBoxH)
                     
                     render.setColor(boothHexInputActive and Color(245, 158, 11, 220) or (hexHov and Color(40, 53, 72, 220) or Color(15, 23, 42, 220)))
@@ -2048,7 +1854,8 @@ function _G.MeshLoaderUI.init(ctx)
                     
                     render.setFont(fBoothMono)
                     render.setColor(boothHexInputActive and Color(255, 255, 255) or Color(203, 213, 225))
-                    render.drawSimpleText(hexBoxX + 8, hexBoxY + 13, "Hex: " .. hexStr, 0, 1)
+                    local hexDisp = boothHexInputActive and (boothHexInput .. (math.floor(timer.systime() * 2) % 2 == 0 and "|" or "")) or ("Hex: #" .. hexStr)
+                    render.drawSimpleText(hexBoxX + 8, hexBoxY + 13, hexDisp, 0, 1)
                     
                     local prevX, prevY, prevW, prevH = colX + colW - 60, colY, 58, 44
                     render.setColor(Color(curCol.r, curCol.g, curCol.b, curCol.a or 255))
@@ -2114,15 +1921,8 @@ function _G.MeshLoaderUI.init(ctx)
                     render.setColor(rstHov and Color(255, 255, 255) or Color(226, 232, 240))
                     render.drawSimpleText(colX + colW / 2, rstBtnY + 14, "Reset to Chip Defaults", 1, 1)
 
-                    local subTabY = isWorkshop and (colY + 326) or specY
-                    if not isWorkshop then
-                        render.setColor(Color(20, 26, 38, 200))
-                        render.drawRect(specX - 6, specY - 6, specW + 12, contentH - 50)
-                        render.setColor(Color(30, 41, 59, 150))
-                        render.drawRect(specX - 6, specY - 6, specW + 12, 1)
-                    end
-                    
-                    local subTabW = math.floor((specW - 16) / (isWorkshop and 2 or 3))
+                    local subTabY = colY + 326
+                    local subTabW = math.floor((specW - 16) / 2)
                     
                     local cTabHov = inRect(specX, subTabY, subTabW, 26)
                     render.setColor((boothSpecularMode == 1) and Color(245, 158, 11, 255) or (cTabHov and Color(40, 53, 72, 255) or Color(20, 27, 40, 255)))
@@ -2135,7 +1935,7 @@ function _G.MeshLoaderUI.init(ctx)
                     render.setColor((boothSpecularMode == 2) and Color(245, 158, 11, 255) or (sTabHov and Color(40, 53, 72, 255) or Color(20, 27, 40, 255)))
                     render.drawRect(specX + subTabW + 8, subTabY, subTabW, 26)
                     render.setColor((boothSpecularMode == 2) and Color(255, 255, 255) or Color(148, 163, 184, 255))
-                    render.drawSimpleText(specX + subTabW + 8 + subTabW / 2, subTabY + 13, "Phong & RimLight", 1, 1)
+                    render.drawSimpleText(specX + subTabW + 8 + subTabW / 2, subTabY + 13, "Shaders & EnvMap", 1, 1)
 
                     if boothSpecularMode == 1 then
                         local py = subTabY + 34
@@ -2200,36 +2000,51 @@ function _G.MeshLoaderUI.init(ctx)
                             end
                         end
                     elseif boothSpecularMode == 2 then
-                        local py = subTabY + 34
+                        local py = subTabY + 32
                         local pBoost = state.phongBoost or 1
                         local pExp = state.phongExp or 64
                         local rBoost = state.rimLightBoost or 0.25
                         local rExp = state.rimLightExp or 4
+                        local eCon = state.envMapContrast ~= nil and state.envMapContrast or 1
+                        local eSat = state.envMapSaturation ~= nil and state.envMapSaturation or 1
+                        local eFre = state.envMapFresnel ~= nil and state.envMapFresnel or 1
                         
                         render.setFont(fBoothMain)
                         render.setColor(Color(56, 189, 248, 255))
                         render.drawSimpleText(specX, py + 8, "Phong Specular Shaders", 0, 1)
                         
-                        local newPBoost = drawSlider("phong_boost", specX, py + 26, specW, "Phong Boost", pBoost, 0, 50, true, Color(56, 189, 248))
-                        local newPExp = drawSlider("phong_exp", specX, py + 64, specW, "Phong Exponent (Tightness)", pExp, 1, 2048, false, Color(56, 189, 248))
+                        local newPBoost = drawSlider("phong_boost", specX, py + 24, specW, "Phong Boost", pBoost, 0, 50, true, Color(56, 189, 248))
+                        local newPExp = drawSlider("phong_exp", specX, py + 58, specW, "Phong Exponent (Tightness)", pExp, 1, 2048, false, Color(56, 189, 248))
                         
-                        local ry = py + 120
+                        local ry = py + 98
                         render.setFont(fBoothMain)
                         render.setColor(Color(52, 211, 153, 255))
                         render.drawSimpleText(specX, ry + 8, "RimLight Edge & Halo Lighting", 0, 1)
                         
-                        local newRBoost = drawSlider("rim_boost", specX, ry + 26, specW, "RimLight Boost", rBoost, 0, 50, true, Color(52, 211, 153))
-                        local newRExp = drawSlider("rim_exp", specX, ry + 64, specW, "RimLight Exponent", rExp, 1, 512, false, Color(52, 211, 153))
+                        local newRBoost = drawSlider("rim_boost", specX, ry + 24, specW, "RimLight Boost", rBoost, 0, 50, true, Color(52, 211, 153))
+                        local newRExp = drawSlider("rim_exp", specX, ry + 58, specW, "RimLight Exponent", rExp, 1, 512, false, Color(52, 211, 153))
+
+                        local ey = ry + 98
+                        render.setFont(fBoothMain)
+                        render.setColor(Color(245, 158, 11, 255))
+                        render.drawSimpleText(specX, ey + 8, "EnvMap Reflection Shaders", 0, 1)
+
+                        local newECon = drawSlider("envmap_contrast", specX, ey + 24, specW, "EnvMap Contrast", eCon, 0, 2, true, Color(245, 158, 11))
+                        local newESat = drawSlider("envmap_saturation", specX, ey + 58, specW, "EnvMap Saturation", eSat, 0, 2, true, Color(245, 158, 11))
+                        local newEFre = drawSlider("envmap_fresnel", specX, ey + 92, specW, "EnvMap Fresnel", eFre, 0, 1, true, Color(245, 158, 11))
                         
-                        if newPBoost ~= pBoost or newPExp ~= pExp or newRBoost ~= rBoost or newRExp ~= rExp then
+                        if newPBoost ~= pBoost or newPExp ~= pExp or newRBoost ~= rBoost or newRExp ~= rExp or newECon ~= eCon or newESat ~= eSat or newEFre ~= eFre then
                             state.phongBoost = newPBoost
                             state.phongExp = newPExp
                             state.rimLightBoost = newRBoost
                             state.rimLightExp = newRExp
+                            state.envMapContrast = newECon
+                            state.envMapSaturation = newESat
+                            state.envMapFresnel = newEFre
                             activeReg.currentCommandColors[activeCmdLower] = state
                             for _, v in ipairs(activeReg.config.meshes or {}) do
                                 if v.ColorCommand and v.ColorCommand:lower() == activeCmdLower then
-                                    activeReg.applyColorCommandUpdate(v, state.color, state.phongTint, state.envMapTint, state.phongMult, state.envMapMult, newPBoost, newPExp, newRBoost, newRExp)
+                                    activeReg.applyColorCommandUpdate(v, state.color, state.phongTint, state.envMapTint, state.phongMult, state.envMapMult, newPBoost, newPExp, newRBoost, newRExp, newECon, newESat, newEFre)
                                 end
                             end
                         end
@@ -2255,16 +2070,16 @@ function _G.MeshLoaderUI.init(ctx)
                     activeReg.cachedSwapList = swapList
                 end
                 
-                local listX = isWorkshop and contentX or (contentX + 16)
-                local listY = contentY + (isWorkshop and 84 or 94)
-                local listW = isWorkshop and contentW or (contentW - 32)
-                local listH = contentH - (isWorkshop and 90 or 100)
+                local listX = contentX
+                local listY = contentY + 84
+                local listW = contentW
+                local listH = contentH - 90
                 
                 render.setFont(fBoothMain)
                 render.setColor(Color(245, 158, 11, 255))
                 render.drawSimpleText(listX, contentY + 16, "Texture Swaps & Liveries (" .. #swapList .. "):", 0, 1)
                 
-                local defBtnW = isWorkshop and contentW or (contentW - 32)
+                local defBtnW = contentW
                 local defBtnHov = inRect(listX, contentY + 36, defBtnW, 26)
                 render.setColor(defBtnHov and Color(239, 68, 68, 255) or Color(30, 41, 59, 255))
                 render.drawRect(listX, contentY + 36, defBtnW, 26)
@@ -2273,12 +2088,12 @@ function _G.MeshLoaderUI.init(ctx)
                 render.drawSimpleText(listX + defBtnW / 2, contentY + 49, "Reset All Swaps to Defaults", 1, 1)
                 
                 local curY = listY - (_G.MeshLoaderScrollSwaps or 0)
-                local cardW = isWorkshop and contentW or (contentW - 48)
+                local cardW = contentW
                 local cardX = listX
                 
                 for idx, sEntry in ipairs(swapList) do
                     local isDyn = type(sEntry.data) == "table" and (sEntry.data.dynamic == true or sEntry.data.dynamicMax ~= nil)
-                    local cardH = isDyn and (isWorkshop and 76 or 82) or (isWorkshop and 42 or 44)
+                    local cardH = isDyn and 76 or 42
                     
                     if curY + cardH >= listY and curY <= listY + listH then
                         local isAct = false
@@ -2304,10 +2119,10 @@ function _G.MeshLoaderUI.init(ctx)
                         render.setColor(isAct and Color(255, 255, 255) or Color(220, 230, 245))
                         render.drawSimpleText(cardX + 12, curY + 14, sEntry.name, 0, 1)
                         
-                        local togW = isWorkshop and 54 or 90
-                        local togH = isWorkshop and 22 or 26
-                        local togX = cardX + cardW - togW - (isWorkshop and 6 or 8)
-                        local togY = curY + (isWorkshop and (isDyn and 5 or 10) or 8)
+                        local togW = 54
+                        local togH = 22
+                        local togX = cardX + cardW - togW - 6
+                        local togY = curY + (isDyn and 5 or 10)
                         local togHov = inRect(togX, togY, togW, togH)
                         render.setColor(isAct and (togHov and Color(34, 197, 94, 255) or Color(22, 163, 74, 255)) or (togHov and Color(60, 75, 95, 255) or Color(30, 41, 59, 255)))
                         render.drawRect(togX, togY, togW, togH)
@@ -2320,8 +2135,8 @@ function _G.MeshLoaderUI.init(ctx)
                             local dMax = sEntry.data.dynamicMax or 1000
                             local curVal = (activeReg.activeWireSwaps and (activeReg.activeWireSwaps[sEntry.name] or (sEntry.data.input and activeReg.activeWireSwaps[sEntry.data.input]))) or 0
                             local isF = (dMax <= 1)
-                            local sliderW = cardW - (isWorkshop and 52 or 140)
-                            local newVal = drawSlider("dyn_" .. sEntry.name, cardX + (isWorkshop and 8 or 16), curY + (isWorkshop and 30 or 38), sliderW, "Simulate", curVal, dMin, dMax, isF, Color(245, 158, 11))
+                            local sliderW = cardW - 52
+                            local newVal = drawSlider("dyn_" .. sEntry.name, cardX + 8, curY + 30, sliderW, "Simulate", curVal, dMin, dMax, isF, Color(245, 158, 11))
                             
                             if newVal ~= curVal then
                                 activeReg.activeWireSwaps = activeReg.activeWireSwaps or {}
@@ -2336,14 +2151,14 @@ function _G.MeshLoaderUI.init(ctx)
                                 end
                             end
                             
-                            local rstX = cardX + cardW - (isWorkshop and 36 or 110)
-                            local rstY = curY + (isWorkshop and 48 or 44)
-                            local rstHov = inRect(rstX, rstY, isWorkshop and 30 or 80, isWorkshop and 20 or 24)
+                            local rstX = cardX + cardW - 36
+                            local rstY = curY + 48
+                            local rstHov = inRect(rstX, rstY, 30, 20)
                             render.setColor(rstHov and Color(239, 68, 68, 255) or Color(40, 50, 65, 255))
-                            render.drawRect(rstX, rstY, isWorkshop and 30 or 80, isWorkshop and 20 or 24)
+                            render.drawRect(rstX, rstY, 30, 20)
                             render.setFont(fBoothSmall)
                             render.setColor(Color(255, 255, 255))
-                            render.drawSimpleText(rstX + (isWorkshop and 15 or 40), rstY + (isWorkshop and 10 or 12), "0", 1, 1)
+                            render.drawSimpleText(rstX + 15, rstY + 10, "0", 1, 1)
                         end
                     end
                     curY = curY + cardH + 6
@@ -2357,104 +2172,63 @@ function _G.MeshLoaderUI.init(ctx)
                 boothSelectedMesh = math.clamp(boothSelectedMesh, 1, math.max(1, totalM))
                 local curM = allMeshes[boothSelectedMesh]
                 
-                local infoX, infoY, infoW, panelH
-                local trX, trY, trW
+                local infoX = contentX
+                local infoY = contentY
+                local infoW = contentW
+                local panelH = contentH
                 
-                if isWorkshop then
-                    -- LEFT SIDEBAR: Submesh Selector & Inspector
-                    infoX = contentX
-                    infoY = contentY
-                    infoW = contentW
-                    panelH = contentH
-                    
-                    -- Selector Header Bar
-                    render.setColor(Color(20, 26, 38, 255))
-                    render.drawRect(infoX, infoY, infoW, 36)
-                    render.setColor(Color(30, 41, 59, 180))
-                    render.drawRect(infoX, infoY, infoW, 1)
-                    
-                    local prevHover = inRect(infoX + 4, infoY + 4, 28, 28)
-                    render.setColor(prevHover and Color(245, 158, 11, 255) or Color(30, 41, 59, 255))
-                    render.drawRect(infoX + 4, infoY + 4, 28, 28)
-                    render.setFont(fBoothTab)
-                    render.setColor(Color(255, 255, 255))
-                    render.drawSimpleText(infoX + 18, infoY + 18, "<", 1, 1)
-                    
-                    local nextHover = inRect(infoX + infoW - 32, infoY + 4, 28, 28)
-                    render.setColor(nextHover and Color(245, 158, 11, 255) or Color(30, 41, 59, 255))
-                    render.drawRect(infoX + infoW - 32, infoY + 4, 28, 28)
-                    render.setFont(fBoothTab)
-                    render.setColor(Color(255, 255, 255))
-                    render.drawSimpleText(infoX + infoW - 18, infoY + 18, ">", 1, 1)
-                    
-                    local meshTitle = "Submesh #" .. boothSelectedMesh .. " / " .. totalM
-                    if curM then
-                        local name = (curM.mdl or ""):match("[^/]+$") or "Mesh"
-                        meshTitle = meshTitle .. "  -  " .. name:gsub("%%20", " ")
-                    end
-                    render.setFont(fBoothSmall)
-                    render.setColor(Color(245, 158, 11, 255))
-                    render.drawSimpleText(infoX + infoW / 2, infoY + 18, meshTitle, 1, 1)
-                    
-                    -- RIGHT FLOATING WINDOW: Transforms & Shader Controls
-                    local rightW = math.floor(380 * hudScale)
-                    local rightX = scrW - rightW - 24
-                    local rightY = 68
-                    local rightH = scrH - 120
-                    
-                    render.setColor(Color(12, 16, 24, 245))
-                    render.drawRect(rightX, rightY, rightW, rightH)
-                    render.setColor(Color(30, 41, 59, 240))
-                    render.drawRect(rightX - 1, rightY - 1, rightW + 2, 1)
-                    render.drawRect(rightX - 1, rightY + rightH, rightW + 2, 1)
-                    render.drawRect(rightX - 1, rightY, 1, rightH)
-                    render.drawRect(rightX + rightW, rightY, 1, rightH)
-                    render.setColor(Color(245, 158, 11, 255))
-                    render.drawRect(rightX, rightY, rightW, 2)
-                    
-                    render.setFont(fBoothMain)
-                    render.setColor(Color(255, 255, 255, 255))
-                    render.drawSimpleText(rightX + 16, rightY + 18, "SUBMESH TUNING: #" .. boothSelectedMesh, 0, 1)
-                    
-                    trX = rightX + 16
-                    trY = rightY + 38
-                    trW = rightW - 32
-                else
-                    -- CLASSIC WINDOWED MODE
-                    render.setColor(Color(20, 26, 38, 255))
-                    render.drawRect(contentX + 12, contentY + 8, contentW - 24, 38)
-                    
-                    local prevHover = inRect(contentX + 16, contentY + 12, 38, 30)
-                    render.setColor(prevHover and Color(14, 165, 233, 255) or Color(30, 41, 59, 255))
-                    render.drawRect(contentX + 16, contentY + 12, 38, 30)
-                    render.setFont(fBoothTab)
-                    render.setColor(Color(255, 255, 255))
-                    render.drawSimpleText(contentX + 35, contentY + 27, "<", 1, 1)
-                    
-                    local nextHover = inRect(contentX + contentW - 54, contentY + 12, 38, 30)
-                    render.setColor(nextHover and Color(14, 165, 233, 255) or Color(30, 41, 59, 255))
-                    render.drawRect(contentX + contentW - 54, contentY + 12, 38, 30)
-                    render.setFont(fBoothTab)
-                    render.setColor(Color(255, 255, 255))
-                    render.drawSimpleText(contentX + contentW - 35, contentY + 27, ">", 1, 1)
-                    
-                    local meshTitle = "Submesh #" .. boothSelectedMesh .. " of " .. totalM
-                    if curM then
-                        local name = (curM.mdl or ""):match("[^/]+$") or "Mesh"
-                        meshTitle = meshTitle .. "  -  " .. name:gsub("%%20", " ")
-                    end
-                    render.setFont(fBoothMain)
-                    render.setColor(Color(241, 245, 249, 255))
-                    render.drawSimpleText(contentX + contentW / 2, contentY + 27, meshTitle, 1, 1)
-                    
-                    infoX = contentX + 16
-                    infoY = contentY + 54
-                    infoW = math.floor(450 * hudScale)
-                    panelH = contentH - 68
-                    trX = infoX + infoW + 18
-                    trY = contentY + 54
-                    trW = contentW - (infoW + 32)
+                -- Selector Header Bar
+                render.setColor(Color(20, 26, 38, 255))
+                render.drawRect(infoX, infoY, infoW, 36)
+                render.setColor(Color(30, 41, 59, 180))
+                render.drawRect(infoX, infoY, infoW, 1)
+                
+                local prevHover = inRect(infoX + 4, infoY + 4, 28, 28)
+                render.setColor(prevHover and Color(245, 158, 11, 255) or Color(30, 41, 59, 255))
+                render.drawRect(infoX + 4, infoY + 4, 28, 28)
+                render.setFont(fBoothTab)
+                render.setColor(Color(255, 255, 255))
+                render.drawSimpleText(infoX + 18, infoY + 18, "<", 1, 1)
+                
+                local nextHover = inRect(infoX + infoW - 32, infoY + 4, 28, 28)
+                render.setColor(nextHover and Color(245, 158, 11, 255) or Color(30, 41, 59, 255))
+                render.drawRect(infoX + infoW - 32, infoY + 4, 28, 28)
+                render.setFont(fBoothTab)
+                render.setColor(Color(255, 255, 255))
+                render.drawSimpleText(infoX + infoW - 18, infoY + 18, ">", 1, 1)
+                
+                local meshTitle = "Submesh #" .. boothSelectedMesh .. " / " .. totalM
+                if curM then
+                    local name = (curM.mdl or ""):match("[^/]+$") or "Mesh"
+                    meshTitle = meshTitle .. "  -  " .. name:gsub("%%20", " ")
                 end
+                render.setFont(fBoothSmall)
+                render.setColor(Color(245, 158, 11, 255))
+                render.drawSimpleText(infoX + infoW / 2, infoY + 18, meshTitle, 1, 1)
+                
+                -- RIGHT FLOATING WINDOW: Transforms & Shader Controls
+                local rightW = math.floor(380 * hudScale)
+                local rightX = scrW - rightW - 24
+                local rightY = 68
+                local rightH = scrH - 120
+                
+                render.setColor(Color(12, 16, 24, 245))
+                render.drawRect(rightX, rightY, rightW, rightH)
+                render.setColor(Color(30, 41, 59, 240))
+                render.drawRect(rightX - 1, rightY - 1, rightW + 2, 1)
+                render.drawRect(rightX - 1, rightY + rightH, rightW + 2, 1)
+                render.drawRect(rightX - 1, rightY, 1, rightH)
+                render.drawRect(rightX + rightW, rightY, 1, rightH)
+                render.setColor(Color(245, 158, 11, 255))
+                render.drawRect(rightX, rightY, rightW, 2)
+                
+                render.setFont(fBoothMain)
+                render.setColor(Color(255, 255, 255, 255))
+                render.drawSimpleText(rightX + 16, rightY + 18, "SUBMESH TUNING: #" .. boothSelectedMesh, 0, 1)
+                
+                local trX = rightX + 16
+                local trY = rightY + 38
+                local trW = rightW - 32
 
                 if curM then
                     -- Inherit chip defaults cleanly if not set on submesh
@@ -2470,15 +2244,7 @@ function _G.MeshLoaderUI.init(ctx)
                         curM.scale = Vector(1, 1, 1)
                     end
 
-                    -- Properties Inspector Box
-                    if not isWorkshop then
-                        render.setColor(Color(20, 26, 38, 200))
-                        render.drawRect(infoX, infoY, infoW, panelH)
-                        render.setColor(Color(30, 41, 59, 150))
-                        render.drawRect(infoX, infoY, infoW, 1)
-                    end
-                    
-                    local ly = isWorkshop and (infoY + 46) or (infoY + 36)
+                    local ly = infoY + 46
                     local labelColW = math.floor(110 * hudScale)
                     
                     local function truncStr(txt, maxLen)
@@ -2522,11 +2288,11 @@ function _G.MeshLoaderUI.init(ctx)
                         render.setColor(Color(241, 245, 249, 255))
                         render.drawSimpleText(infoX + 8 + labelColW, ly, tostring(pItem.val), 0, 1)
                         
-                        ly = ly + (isWorkshop and 18 or 20)
+                        ly = ly + 18
                     end
 
                     -- Control Buttons
-                    local btnY = infoY + panelH - (isWorkshop and 120 or 110)
+                    local btnY = infoY + panelH - 120
                     
                     -- Toggle Visibility Button
                     local visHov = inRect(infoX + 4, btnY, infoW - 8, 26)
@@ -2559,14 +2325,6 @@ function _G.MeshLoaderUI.init(ctx)
                     render.setColor(Color(255, 255, 255))
                     render.drawSimpleText(infoX + infoW / 2, btnY + 101, "Export Lua Chunk", 1, 1)
 
-                    -- TUNING PANEL (Transforms & Material Tuning)
-                    if not isWorkshop then
-                        render.setColor(Color(20, 26, 38, 200))
-                        render.drawRect(trX, trY, trW, panelH)
-                        render.setColor(Color(30, 41, 59, 150))
-                        render.drawRect(trX, trY, trW, 1)
-                    end
-                    
                     -- Sub-tabs: [ Transforms ] | [ Material & Lighting ]
                     local subTabW = math.floor((trW - 16) / 2)
                     local isTransTab = (boothSubmeshMode == 1)
@@ -2787,19 +2545,22 @@ function _G.MeshLoaderUI.init(ctx)
                             end
                             
                         elseif curMatMode == 3 then
-                            -- SUB-MODE 3: PHONG & RIMLIGHT SHADERS
+                            -- SUB-MODE 3: PHONG, RIMLIGHT & ENVMAP SHADERS
                             local py = trY + 98
                             local pB = curM.PhongBoost or 1
                             local pE = curM.PhongExp or 64
                             local rB = curM.RimLightBoost or 0.25
                             local rE = curM.RimLightExp or 4
+                            local eC = curM.EnvMapContrast ~= nil and tonumber(curM.EnvMapContrast) or 1
+                            local eS = curM.EnvMapSaturation ~= nil and tonumber(curM.EnvMapSaturation) or 1
+                            local eF = curM.EnvMapFresnel ~= nil and tonumber(curM.EnvMapFresnel) or 1
                             
                             render.setFont(fBoothMain)
                             render.setColor(Color(56, 189, 248, 255))
                             render.drawSimpleText(trX, py + 8, "Phong Specular Shaders ($phong)", 0, 1)
                             
-                            local newPB = drawSlider("sub_pb", trX, py + 26, trW, "Phong Boost ($phongboost)", pB, 0, 50, true, Color(56, 189, 248))
-                            local newPE = drawSlider("sub_pe", trX, py + 62, trW, "Phong Exponent ($phongexponent)", pE, 1, 2048, false, Color(56, 189, 248))
+                            local newPB = drawSlider("sub_pb", trX, py + 24, trW, "Phong Boost ($phongboost)", pB, 0, 50, true, Color(56, 189, 248))
+                            local newPE = drawSlider("sub_pe", trX, py + 58, trW, "Phong Exponent ($phongexponent)", pE, 1, 2048, false, Color(56, 189, 248))
                             
                             if newPB ~= pB or newPE ~= pE then
                                 curM.PhongBoost = newPB
@@ -2807,17 +2568,33 @@ function _G.MeshLoaderUI.init(ctx)
                                 matChanged = true
                             end
                             
-                            local ry = py + 108
+                            local ry = py + 98
                             render.setFont(fBoothMain)
                             render.setColor(Color(52, 211, 153, 255))
                             render.drawSimpleText(trX, ry + 8, "RimLight Lighting ($rimlight)", 0, 1)
                             
-                            local newRB = drawSlider("sub_rb", trX, ry + 26, trW, "RimLight Boost ($rimlightboost)", rB, 0, 50, true, Color(52, 211, 153))
-                            local newRE = drawSlider("sub_re", trX, ry + 62, trW, "RimLight Exponent ($rimlightexponent)", rE, 1, 512, false, Color(52, 211, 153))
+                            local newRB = drawSlider("sub_rb", trX, ry + 24, trW, "RimLight Boost ($rimlightboost)", rB, 0, 50, true, Color(52, 211, 153))
+                            local newRE = drawSlider("sub_re", trX, ry + 58, trW, "RimLight Exponent ($rimlightexponent)", rE, 1, 512, false, Color(52, 211, 153))
                             
                             if newRB ~= rB or newRE ~= rE then
                                 curM.RimLightBoost = newRB
                                 curM.RimLightExp = newRE
+                                matChanged = true
+                            end
+
+                            local ey = ry + 98
+                            render.setFont(fBoothMain)
+                            render.setColor(Color(245, 158, 11, 255))
+                            render.drawSimpleText(trX, ey + 8, "EnvMap Reflections ($envmap)", 0, 1)
+
+                            local newEC = drawSlider("sub_ec", trX, ey + 24, trW, "EnvMap Contrast ($envmapcontrast)", eC, 0, 2, true, Color(245, 158, 11))
+                            local newES = drawSlider("sub_es", trX, ey + 58, trW, "EnvMap Saturation ($envmapsaturation)", eS, 0, 2, true, Color(245, 158, 11))
+                            local newEF = drawSlider("sub_ef", trX, ey + 92, trW, "EnvMap Fresnel ($envmapfresnel)", eF, 0, 1, true, Color(245, 158, 11))
+
+                            if newEC ~= eC or newES ~= eS or newEF ~= eF then
+                                curM.EnvMapContrast = newEC
+                                curM.EnvMapSaturation = newES
+                                curM.EnvMapFresnel = newEF
                                 matChanged = true
                             end
                         end
@@ -2841,28 +2618,21 @@ function _G.MeshLoaderUI.init(ctx)
                     activeReg.cachedPartList = partList
                 end
                 
-                local cardW = isWorkshop and contentW or (contentW - 32)
-                local listX = isWorkshop and contentX or (contentX + 16)
-                local listY = isWorkshop and contentY or (contentY + 20)
-                local listH = isWorkshop and contentH or (contentH - 40)
+                local cardW = contentW
+                local listX = contentX
+                local listY = contentY
+                local listH = contentH
                 
                 if #partList == 0 then
                     render.setFont(fBoothMain)
                     render.setColor(Color(255, 200, 100, 255))
-                    if isWorkshop then
-                        render.drawSimpleText(listX + 12, listY + 30, "No 'Part' tagged bodykits", 0, 1)
-                        render.setFont(fBoothSmall)
-                        render.setColor(Color(148, 163, 184, 255))
-                        render.drawSimpleText(listX + 12, listY + 56, "Add Part = \"Spoiler\" and", 0, 1)
-                        render.drawSimpleText(listX + 12, listY + 74, "Variant = 1, 2... in config.", 0, 1)
-                    else
-                        render.drawSimpleText(listX + 16, listY + 30, "No 'Part' tagged dynamic bodykit meshes", 0, 1)
-                        render.setFont(fBoothSmall)
-                        render.setColor(Color(148, 163, 184, 255))
-                        render.drawSimpleText(listX + 16, listY + 60, "Tip: Add Part = \"Spoiler\" and Variant = 1, 2... to submeshes in config", 0, 1)
-                    end
+                    render.drawSimpleText(listX + 12, listY + 30, "No 'Part' tagged bodykits", 0, 1)
+                    render.setFont(fBoothSmall)
+                    render.setColor(Color(148, 163, 184, 255))
+                    render.drawSimpleText(listX + 12, listY + 56, "Add Part = \"Spoiler\" and", 0, 1)
+                    render.drawSimpleText(listX + 12, listY + 74, "Variant = 1, 2... in config.", 0, 1)
                 else
-                    local cardH = isWorkshop and 74 or 54
+                    local cardH = 74
                     local totalH = #partList * (cardH + 8)
                     local maxScroll = math.max(0, totalH - listH)
                     local curScroll = math.clamp(_G.MeshLoaderScrollParts or 0, 0, maxScroll)
@@ -2888,107 +2658,54 @@ function _G.MeshLoaderUI.init(ctx)
                             local hasV1 = pEntry.data.variants and pEntry.data.variants[1]
                             local statusSub = isOff and "Status: Unequipped (Hidden)" or (string.format("Installed: Option %d of %d", activeVar, maxV) .. (not hasV1 and activeVar == 1 and " (Empty Base)" or ""))
                             
-                            if isWorkshop then
-                                -- Workshop Mode Compact Card Layout
-                                render.setFont(fBoothMain)
-                                render.setColor(Color(245, 158, 11, 255))
-                                render.drawSimpleText(listX + 10, curY + 14, pName:upper(), 0, 1)
-                                
-                                render.setFont(fBoothSmall)
-                                render.setColor(Color(148, 163, 184, 255))
-                                render.drawSimpleText(listX + 10, curY + 28, statusSub, 0, 1)
-                                
-                                local btnY = curY + 42
-                                local btnH = 24
-                                
-                                -- Prev Button [<]
-                                local prevHov = inRect(listX + 10, btnY, 26, btnH)
-                                render.setColor(prevHov and Color(40, 53, 72, 255) or Color(25, 33, 46, 255))
-                                render.drawRect(listX + 10, btnY, 26, btnH)
-                                render.setFont(fBoothTab)
-                                render.setColor(Color(255, 255, 255))
-                                render.drawSimpleText(listX + 23, btnY + 12, "<", 1, 1)
-                                
-                                -- Variant Badge
-                                local badgeW = cardW - 130
-                                local badgeX = listX + 38
-                                render.setColor(isOff and Color(30, 38, 50, 255) or Color(245, 158, 11, 220))
-                                render.drawRect(badgeX, btnY, badgeW, btnH)
-                                render.setFont(fBoothSmall)
-                                render.setColor(isOff and Color(156, 163, 175, 255) or Color(255, 255, 255))
-                                local varText = isOff and "None (Off)" or ("Variant " .. activeVar .. " / " .. maxV)
-                                render.drawSimpleText(badgeX + badgeW / 2, btnY + 12, varText, 1, 1)
-                                
-                                -- Next Button [>]
-                                local nextX = listX + cardW - 90
-                                local nextHov = inRect(nextX, btnY, 26, btnH)
-                                render.setColor(nextHov and Color(40, 53, 72, 255) or Color(25, 33, 46, 255))
-                                render.drawRect(nextX, btnY, 26, btnH)
-                                render.setFont(fBoothTab)
-                                render.setColor(Color(255, 255, 255))
-                                render.drawSimpleText(nextX + 13, btnY + 12, ">", 1, 1)
-                                
-                                -- Toggle Button [ Equip / Off ]
-                                local togX = listX + cardW - 60
-                                local togW = 50
-                                local togHov = inRect(togX, btnY, togW, btnH)
-                                render.setColor(isOff and (togHov and Color(34, 197, 94, 200) or Color(22, 101, 52, 200)) or (togHov and Color(239, 68, 68, 200) or Color(153, 27, 27, 200)))
-                                render.drawRect(togX, btnY, togW, btnH)
-                                render.setFont(fBoothSmall)
-                                render.setColor(Color(255, 255, 255))
-                                render.drawSimpleText(togX + togW / 2, btnY + 12, isOff and "Equip" or "Off", 1, 1)
-                            else
-                                -- Windowed Mode Layout
-                                render.setFont(fBoothMain)
-                                render.setColor(Color(56, 189, 248, 255))
-                                render.drawSimpleText(listX + 20, curY + 18, pName:upper(), 0, 1)
-                                
-                                render.setFont(fBoothSmall)
-                                render.setColor(Color(148, 163, 184, 255))
-                                render.drawSimpleText(listX + 20, curY + 36, statusSub, 0, 1)
-                                
-                                local ctrlW = 320
-                                local ctrlX = listX + cardW - ctrlW - 16
-                                local btnY = curY + 12
-                                local btnH = 30
-                                
-                                -- Prev Button [<]
-                                local prevHov = inRect(ctrlX, btnY, 32, btnH)
-                                render.setColor(prevHov and Color(40, 53, 72, 255) or Color(25, 33, 46, 255))
-                                render.drawRect(ctrlX, btnY, 32, btnH)
-                                render.setFont(fBoothTab)
-                                render.setColor(Color(255, 255, 255))
-                                render.drawSimpleText(ctrlX + 16, btnY + 15, "<", 1, 1)
-                                
-                                -- Current Variant Badge
-                                local badgeW = 160
-                                local badgeX = ctrlX + 36
-                                render.setColor(isOff and Color(30, 38, 50, 255) or Color(14, 165, 233, 230))
-                                render.drawRect(badgeX, btnY, badgeW, btnH)
-                                render.setFont(fBoothSmall)
-                                render.setColor(isOff and Color(156, 163, 175, 255) or Color(255, 255, 255))
-                                local varText = isOff and "None (Off)" or ("Variant " .. activeVar .. " / " .. maxV)
-                                render.drawSimpleText(badgeX + badgeW / 2, btnY + 15, varText, 1, 1)
-                                
-                                -- Next Button [>]
-                                local nextX = badgeX + badgeW + 4
-                                local nextHov = inRect(nextX, btnY, 32, btnH)
-                                render.setColor(nextHov and Color(40, 53, 72, 255) or Color(25, 33, 46, 255))
-                                render.drawRect(nextX, btnY, 32, btnH)
-                                render.setFont(fBoothTab)
-                                render.setColor(Color(255, 255, 255))
-                                render.drawSimpleText(nextX + 16, btnY + 15, ">", 1, 1)
-                                
-                                -- Unequip / Toggle Button [ Off / On ]
-                                local togX = nextX + 36 + 4
-                                local togW = 50
-                                local togHov = inRect(togX, btnY, togW, btnH)
-                                render.setColor(isOff and (togHov and Color(34, 197, 94, 200) or Color(22, 101, 52, 200)) or (togHov and Color(239, 68, 68, 200) or Color(153, 27, 27, 200)))
-                                render.drawRect(togX, btnY, togW, btnH)
-                                render.setFont(fBoothSmall)
-                                render.setColor(Color(255, 255, 255))
-                                render.drawSimpleText(togX + togW / 2, btnY + 15, isOff and "Equip" or "Off", 1, 1)
-                            end
+                            -- Compact Card Layout
+                            render.setFont(fBoothMain)
+                            render.setColor(Color(245, 158, 11, 255))
+                            render.drawSimpleText(listX + 10, curY + 14, pName:upper(), 0, 1)
+                            
+                            render.setFont(fBoothSmall)
+                            render.setColor(Color(148, 163, 184, 255))
+                            render.drawSimpleText(listX + 10, curY + 28, statusSub, 0, 1)
+                            
+                            local btnY = curY + 42
+                            local btnH = 24
+                            
+                            -- Prev Button [<]
+                            local prevHov = inRect(listX + 10, btnY, 26, btnH)
+                            render.setColor(prevHov and Color(40, 53, 72, 255) or Color(25, 33, 46, 255))
+                            render.drawRect(listX + 10, btnY, 26, btnH)
+                            render.setFont(fBoothTab)
+                            render.setColor(Color(255, 255, 255))
+                            render.drawSimpleText(listX + 23, btnY + 12, "<", 1, 1)
+                            
+                            -- Variant Badge
+                            local badgeW = cardW - 130
+                            local badgeX = listX + 38
+                            render.setColor(isOff and Color(30, 38, 50, 255) or Color(245, 158, 11, 220))
+                            render.drawRect(badgeX, btnY, badgeW, btnH)
+                            render.setFont(fBoothSmall)
+                            render.setColor(isOff and Color(156, 163, 175, 255) or Color(255, 255, 255))
+                            local varText = isOff and "None (Off)" or ("Variant " .. activeVar .. " / " .. maxV)
+                            render.drawSimpleText(badgeX + badgeW / 2, btnY + 12, varText, 1, 1)
+                            
+                            -- Next Button [>]
+                            local nextX = listX + cardW - 90
+                            local nextHov = inRect(nextX, btnY, 26, btnH)
+                            render.setColor(nextHov and Color(40, 53, 72, 255) or Color(25, 33, 46, 255))
+                            render.drawRect(nextX, btnY, 26, btnH)
+                            render.setFont(fBoothTab)
+                            render.setColor(Color(255, 255, 255))
+                            render.drawSimpleText(nextX + 13, btnY + 12, ">", 1, 1)
+                            
+                            -- Toggle Button [ Equip / Off ]
+                            local togX = listX + cardW - 60
+                            local togW = 50
+                            local togHov = inRect(togX, btnY, togW, btnH)
+                            render.setColor(isOff and (togHov and Color(34, 197, 94, 200) or Color(22, 101, 52, 200)) or (togHov and Color(239, 68, 68, 200) or Color(153, 27, 27, 200)))
+                            render.drawRect(togX, btnY, togW, btnH)
+                            render.setFont(fBoothSmall)
+                            render.setColor(Color(255, 255, 255))
+                            render.drawSimpleText(togX + togW / 2, btnY + 12, isOff and "Equip" or "Off", 1, 1)
                         end
                         curY = curY + cardH + 8
                     end
@@ -2996,33 +2713,10 @@ function _G.MeshLoaderUI.init(ctx)
 
             -- TAB 5: PRESETS MANAGER
             elseif boothTab == 5 then
-                local plistX, plistY, plistW, boxH
-                local saveX, saveY, saveW
-                
-                if isWorkshop then
-                    plistX = contentX
-                    plistY = contentY
-                    plistW = contentW
-                    boxH = contentH
-                else
-                    boxH = contentH - 40
-                    plistX = contentX + 16
-                    plistY = contentY + 20
-                    plistW = math.floor(440 * hudScale)
-                    saveX = plistX + plistW + 18
-                    saveY = contentY + 20
-                    saveW = contentW - (plistW + 32)
-                    
-                    render.setColor(Color(20, 26, 38, 200))
-                    render.drawRect(plistX, plistY, plistW, boxH)
-                    render.setColor(Color(30, 41, 59, 150))
-                    render.drawRect(plistX, plistY, plistW, 1)
-                    
-                    render.setColor(Color(20, 26, 38, 200))
-                    render.drawRect(saveX, saveY, saveW, boxH)
-                    render.setColor(Color(30, 41, 59, 150))
-                    render.drawRect(saveX, saveY, saveW, 1)
-                end
+                local plistX = contentX
+                local plistY = contentY
+                local plistW = contentW
+                local boxH = contentH
                 
                 render.setFont(fBoothMain)
                 render.setColor(Color(245, 158, 11, 255))
@@ -3034,7 +2728,7 @@ function _G.MeshLoaderUI.init(ctx)
                     activeReg.cachedPresetsList = boothPresetsList
                 end
                 local maxRows = #boothPresetsList
-                local listAreaH = isWorkshop and (boxH - 160) or (boxH - 95)
+                local listAreaH = boxH - 160
                 local totalPresetH = maxRows * 30
                 local maxScrollP = math.max(0, totalPresetH - listAreaH)
                 _G.MeshLoaderScrollPresets = math.clamp(_G.MeshLoaderScrollPresets or 0, 0, maxScrollP)
@@ -3065,7 +2759,7 @@ function _G.MeshLoaderUI.init(ctx)
 
                 -- Action Buttons [ Load ] [ Overwrite ] [ Delete ]
                 local btnW = math.floor((plistW - 12) / 3)
-                local btnY = isWorkshop and (plistY + boxH - 120) or (plistY + boxH - 42)
+                local btnY = plistY + boxH - 120
                 
                 local loadHov = inRect(plistX, btnY, btnW, 28)
                 render.setColor(loadHov and Color(34, 197, 94, 255) or Color(22, 163, 74, 200))
@@ -3087,9 +2781,9 @@ function _G.MeshLoaderUI.init(ctx)
                 render.drawSimpleText(plistX + (btnW + 6) * 2 + btnW / 2, btnY + 14, "Delete", 1, 1)
 
                 -- Save Preset Input Box
-                local sBoxX = isWorkshop and plistX or saveX
-                local sBoxY = isWorkshop and (plistY + boxH - 85) or saveY
-                local sBoxW = isWorkshop and plistW or saveW
+                local sBoxX = plistX
+                local sBoxY = plistY + boxH - 85
+                local sBoxW = plistW
                 
                 render.setFont(fBoothSmall)
                 render.setColor(Color(148, 163, 184, 255))
@@ -3123,59 +2817,25 @@ function _G.MeshLoaderUI.init(ctx)
                 render.setColor(Color(255, 255, 255))
                 render.drawSimpleText(sBoxX + sBoxW / 2, sBoxY + 68, "Save Current Preset", 1, 1)
 
-                if isWorkshop then
-                    -- Factory Reset Button in 3D Workshop
-                    local fResetY = sBoxY + 88
-                    local fResetHov = inRect(sBoxX, fResetY, sBoxW, 28)
-                    render.setColor(fResetHov and Color(239, 68, 68, 255) or Color(185, 28, 28, 220))
-                    render.drawRect(sBoxX, fResetY, sBoxW, 28)
-                    render.setFont(fBoothTab)
-                    render.setColor(Color(255, 255, 255))
-                    render.drawSimpleText(sBoxX + sBoxW / 2, fResetY + 14, "Factory Reset Vehicle", 1, 1)
-                elseif saveX then
-                    -- Quick Preset Name Suggestions (Clean 2x3 Grid)
-                    render.setFont(fBoothSmall)
-                    render.setColor(Color(148, 163, 184, 255))
-                    render.drawSimpleText(saveX + 16, saveY + 168, "Quick Name Tags:", 0, 1)
-
-                    local quickNames = { "Build 1", "Track Spec", "Street Spec", "Drift Spec", "Show Car", "Night Build" }
-                    local qBtnW = math.floor((saveW - 32 - 16) / 3)
-                    for i, qn in ipairs(quickNames) do
-                        local row = math.floor((i - 1) / 3)
-                        local col = (i - 1) % 3
-                        local qx = saveX + 16 + col * (qBtnW + 8)
-                        local qy = saveY + 188 + row * 32
-                        local qHov = inRect(qx, qy, qBtnW, 26)
-                        render.setColor(qHov and Color(14, 165, 233, 200) or Color(30, 41, 59, 200))
-                        render.drawRect(qx, qy, qBtnW, 26)
-                        render.setColor(qHov and Color(255, 255, 255) or Color(200, 210, 225))
-                        render.drawSimpleText(qx + qBtnW / 2, qy + 13, qn, 1, 1)
-                    end
-
-                    render.setFont(fBoothSmall)
-                    render.setColor(Color(100, 116, 139, 255))
-                    render.drawSimpleText(saveX + 16, saveY + 264, "Chat Alternative:  !savepreset <name>", 0, 1)
-
-                    -- Factory Reset Button in 2D Mode
-                    local fResetY = saveY + 295
-                    local fResetHov = inRect(saveX + 16, fResetY, saveW - 32, 28)
-                    render.setColor(fResetHov and Color(239, 68, 68, 255) or Color(185, 28, 28, 220))
-                    render.drawRect(saveX + 16, fResetY, saveW - 32, 28)
-                    render.setFont(fBoothTab)
-                    render.setColor(Color(255, 255, 255))
-                    render.drawSimpleText(saveX + 16 + (saveW - 32) / 2, fResetY + 14, "Factory Reset Vehicle", 1, 1)
-                end
+                -- Factory Reset Button
+                local fResetY = sBoxY + 88
+                local fResetHov = inRect(sBoxX, fResetY, sBoxW, 28)
+                render.setColor(fResetHov and Color(239, 68, 68, 255) or Color(185, 28, 28, 220))
+                render.drawRect(sBoxX, fResetY, sBoxW, 28)
+                render.setFont(fBoothTab)
+                render.setColor(Color(255, 255, 255))
+                render.drawSimpleText(sBoxX + sBoxW / 2, fResetY + 14, "Factory Reset Vehicle", 1, 1)
             end
         end)
         if not hudOk then
             print(Color(255, 100, 100), "[MeshLoader Booth HUD Error]: ", hudErr)
         end
-    end)
+    end
 
     -- =========================================================================
-    -- UNIFIED BOOTH INPUT / CONTROLS HOOK
+    -- UNIFIED BOOTH INPUT / CONTROLS HOOK (bound only while open)
     -- =========================================================================
-    hook.add("inputPressed", "MeshLoader_UnifiedBoothInputPressed_" .. currentChipId, function(key)
+    local function onBoothInputPressed(key)
         if not isValid(player()) then return end
         if not _G.MeshLoaderBoothOpen or not isBoothActiveOnMe then return end
         
@@ -3183,6 +2843,16 @@ function _G.MeshLoaderUI.init(ctx)
         
         -- ESCAPE KEY (Key 70 or 27 or KEY.ESCAPE)
         if key == 70 or key == 27 or (KEY and key == KEY.ESCAPE) then
+            if boothHexInputActive then
+                boothHexInputActive = false
+                return
+            elseif boothSliderInputId then
+                boothSliderInputId = nil
+                return
+            elseif boothPresetInputActive then
+                setPresetInputActive(false)
+                return
+            end
             setBoothState(false)
             return
         end
@@ -3198,7 +2868,10 @@ function _G.MeshLoaderUI.init(ctx)
             if key == 66 or (KEY and key == KEY.BACKSPACE) then
                 boothSliderInputVal = boothSliderInputVal:sub(1, -2)
                 return
-            elseif key == 64 or (KEY and (key == KEY.ENTER or key == KEY.PAD_ENTER)) then
+            elseif key == 73 or (KEY and key == KEY.DELETE) then
+                boothSliderInputVal = ""
+                return
+            elseif key == 64 or key == 51 or (KEY and (key == KEY.ENTER or key == KEY.PAD_ENTER)) or key == 67 or (KEY and key == KEY.TAB) then
                 local num = tonumber(boothSliderInputVal)
                 if num then
                     applySliderInputValue(boothSliderInputId, num)
@@ -3212,7 +2885,7 @@ function _G.MeshLoaderUI.init(ctx)
                     [6] = "5", [7] = "6", [8] = "7", [9] = "8", [10] = "9",
                     [37] = "0", [38] = "1", [39] = "2", [40] = "3", [41] = "4",
                     [42] = "5", [43] = "6", [44] = "7", [45] = "8", [46] = "9",
-                    [48] = "-", [53] = ".",
+                    [49] = "-", [62] = "-", [52] = ".", [59] = ".",
                 }
                 local numChar = sourceNumMap[key]
                 if not numChar and input.getKeyName then
@@ -3224,6 +2897,7 @@ function _G.MeshLoaderUI.init(ctx)
                     return
                 end
             end
+            return
         end
 
         -- KEYBOARD INPUT FOR PRESET NAME
@@ -3285,7 +2959,10 @@ function _G.MeshLoaderUI.init(ctx)
             if key == 66 or (KEY and key == KEY.BACKSPACE) then
                 boothHexInput = boothHexInput:sub(1, -2)
                 return
-            elseif key == 64 or (KEY and (key == KEY.ENTER or key == KEY.PAD_ENTER)) or key == 67 or (KEY and key == KEY.ESCAPE) then
+            elseif key == 73 or (KEY and key == KEY.DELETE) then
+                boothHexInput = "#"
+                return
+            elseif key == 64 or key == 51 or (KEY and (key == KEY.ENTER or key == KEY.PAD_ENTER)) or key == 67 or (KEY and key == KEY.TAB) then
                 local parsed = parseColorString(boothHexInput)
                 if parsed and activeReg and activeReg.currentCommandColors then
                     local cmdList = {}
@@ -3317,21 +2994,21 @@ function _G.MeshLoaderUI.init(ctx)
                 local sourceKeyMap = {
                     [1] = "0", [2] = "1", [3] = "2", [4] = "3", [5] = "4",
                     [6] = "5", [7] = "6", [8] = "7", [9] = "8", [10] = "9",
-                    [11] = "a", [12] = "b", [13] = "c", [14] = "d", [15] = "e",
-                    [16] = "f",
+                    [11] = "A", [12] = "B", [13] = "C", [14] = "D", [15] = "E",
+                    [16] = "F",
                     [37] = "0", [38] = "1", [39] = "2", [40] = "3", [41] = "4",
                     [42] = "5", [43] = "6", [44] = "7", [45] = "8", [46] = "9",
-                    [48] = "#", [53] = ",",
+                    [58] = ",", [59] = ".", [52] = ".", [65] = " ",
                 }
                 local char = sourceKeyMap[key]
                 if not char and input.getKeyName then
                     local kName = input.getKeyName(key)
-                    if kName and #kName == 1 and kName:match("[%w#,%- ]") then char = kName end
+                    if kName and #kName == 1 and kName:match("[%x#,%s%.]") then char = kName:upper() end
                 end
                 if char and #boothHexInput < 20 then
                     local isShift = (input.isKeyDown and (input.isKeyDown(79) or input.isKeyDown(80) or (KEY and (input.isKeyDown(KEY.LSHIFT) or input.isKeyDown(KEY.RSHIFT)))))
-                    if isShift then
-                        if char == "3" then char = "#" else char = char:upper() end
+                    if isShift and char == "3" then
+                        char = "#"
                     end
                     boothHexInput = boothHexInput .. char
                     local col = parseColorString(boothHexInput)
@@ -3360,6 +3037,7 @@ function _G.MeshLoaderUI.init(ctx)
                     return
                 end
             end
+            return
         end
 
         -- MOUSE LEFT CLICK (MOUSE.LEFT = 107)
@@ -3368,10 +3046,6 @@ function _G.MeshLoaderUI.init(ctx)
             local scrW, scrH = render.getResolution()
             if not scrH or scrH == 0 then scrH = 1080 end
             local hudScale = math.clamp(scrH / 1080, 0.75, 2.0)
-            local winW, winH = math.floor(1040 * hudScale), math.floor(700 * hudScale)
-            local winX = math.clamp(_G.MeshLoaderBoothWinX or math.floor((scrW - winW) / 2), 0, math.max(0, scrW - winW))
-            local winY = math.clamp(_G.MeshLoaderBoothWinY or math.floor((scrH - winH) / 2), 0, math.max(0, scrH - winH))
-            _G.MeshLoaderBoothWinX, _G.MeshLoaderBoothWinY = winX, winY
             local mx, my = input.getCursorPos()
 
             local function handleSliderClick(id, sx, sy, sw, curVal)
@@ -3379,10 +3053,16 @@ function _G.MeshLoaderUI.init(ctx)
                 local valBoxX = sx + sw - valBoxW
                 if inRect(valBoxX, sy - 2, valBoxW, 20) then
                     boothSliderInputId = id
-                    boothSliderInputVal = tostring(curVal or "")
+                    if type(curVal) == "number" then
+                        local formatted = string.format("%.2f", curVal)
+                        formatted = formatted:gsub("(%..-)0+$", "%1"):gsub("%.$", "")
+                        boothSliderInputVal = formatted
+                    else
+                        boothSliderInputVal = tostring(curVal or "")
+                    end
                     boothHexInputActive = false
-                    boothPresetInputActive = false
-                    setPresetInputActive(true)
+                    setPresetInputActive(false)
+                    pcall(input.lockControls, true)
                     return true
                 elseif inRect(sx, sy + 18, sw, 16) then
                     boothDraggingSlider = id
@@ -3394,177 +3074,91 @@ function _G.MeshLoaderUI.init(ctx)
                 return false
             end
 
-            local isWorkshop = (_G.MeshLoaderBoothViewMode == "workshop")
-            local contentX, contentY, contentW, contentH
-            
-            if isWorkshop then
-                -- 1. TOP LEFT: Module Switcher Pills Click
-                local allMods = getDiscoveredModules()
-                local modX = 104
-                local modY = 16
-                for _, mod in ipairs(allMods) do
-                    local btnW = math.max(75, #mod.name * 7 + 20)
-                    if inRect(modX, modY, btnW, 26) then
-                        if not mod.isSelf then
-                            switchBooth(mod)
-                            return
-                        end
-                    end
-                    modX = modX + btnW + 6
-                end
-                
-                -- 2. TOP CENTER: Pill Bar Category Tabs Click
-                local pillW = math.floor(580 * hudScale)
-                local pillH = 44
-                local pillX = math.floor((scrW - pillW) / 2)
-                local pillY = 12
-                local tabW = math.floor((pillW - 16) / 5)
-                for i = 1, 5 do
-                    local tx = pillX + 8 + (i - 1) * tabW
-                    if inRect(tx, pillY + 4, tabW - 4, 36) then
-                        boothTab = i
-                        saveGlobalBoothState()
-                        boothDraggingSlider = nil
-                        boothPresetInputActive = false
-                        boothHexInputActive = false
-                        boothSliderInputId = nil
-                        setPresetInputActive(false)
-                        if i == 5 and activeReg.refreshPresetList then activeReg.refreshPresetList() end
+            -- 1. TOP LEFT: Module Switcher Pills Click
+            local allMods = getDiscoveredModules()
+            local modX = 104
+            local modY = 16
+            for _, mod in ipairs(allMods) do
+                local btnW = math.max(75, #mod.name * 7 + 20)
+                if inRect(modX, modY, btnW, 26) then
+                    if not mod.isSelf then
+                        switchBooth(mod)
                         return
                     end
                 end
-                
-                -- 3. TOP RIGHT: Window Mode & Close Click
-                local rBtnY = 14
-                local rBtnH = 32
-                local closeW = 32
-                local closeX = scrW - closeW - 24
-                if inRect(closeX, rBtnY, closeW, rBtnH) then
-                    setBoothState(false)
-                    return
-                end
-                
-                local winModeW = 125
-                local winModeX = closeX - winModeW - 8
-                if inRect(winModeX, rBtnY, winModeW, rBtnH) then
-                    _G.MeshLoaderBoothViewMode = "windowed"
-                    saveGlobalBoothState()
-                    return
-                end
-                
-                local resetBtnW = 100
-                local resetBtnX = winModeX - resetBtnW - 8
-                if inRect(resetBtnX, rBtnY, resetBtnW, rBtnH) then
-                    if activeReg and activeReg.resetAllSettings then
-                        activeReg.resetAllSettings()
-                    end
-                    return
-                end
-                
-                -- 4. BOTTOM CONTROLS HINT BAR CLICK
-                local hintY = scrH - 36
-                local hintW = math.floor(700 * hudScale)
-                local hintX = math.floor((scrW - hintW) / 2)
-                if inRect(hintX, hintY, hintW, 28) then
-                    focusWorkshopCamera("overview")
-                    return
-                end
-                
-                -- 5. 3D INTERACTIVE ACCESSORY PINS CLICK
-                if boothHoveredPin and (my < scrH - 140) then
-                    boothTab = boothHoveredPin.tab
-                    saveGlobalBoothState()
-                    focusWorkshopCamera(boothHoveredPin.slot, boothHoveredPin.data)
-                    if boothHoveredPin.slot == "part" and boothHoveredPin.data then
-                        boothSelectedPart = boothHoveredPin.data
-                    end
-                    return
-                end
-                
-                -- 6. LEFT FLOATING SIDEBAR BOUNDS
-                local sideW = math.floor(360 * hudScale)
-                local sideX = 24
-                local sideY = 68
-                local sideH = scrH - 120
-                
-                contentX = sideX + 14
-                contentY = sideY + 54
-                contentW = sideW - 28
-                contentH = sideH - 100
-            else
-                -- CLASSIC WINDOWED MODE
-                -- Close Button [ X ]
-                if inRect(winX + winW - 40, winY + 8, 30, 30) then
-                    setBoothState(false)
-                    return
-                end
-                
-                -- Reset All Button on window header
-                local winResetW = 95
-                local winResetX = winX + winW - 40 - winResetW - 8
-                if inRect(winResetX, winY + 8, winResetW, 26) then
-                    if activeReg and activeReg.resetAllSettings then
-                        activeReg.resetAllSettings()
-                    end
-                    return
-                end
-                
-                -- Switch to 3D Workshop Mode Button
-                local wsBtnW = 150
-                local wsBtnX = winX + math.floor(290 * hudScale)
-                if inRect(wsBtnX, winY + 8, wsBtnW, 26) then
-                    _G.MeshLoaderBoothViewMode = "workshop"
-                    saveGlobalBoothState()
-                    focusWorkshopCamera("overview")
-                    return
-                end
-
-                -- Multi-chip module selector bar
-                local allMods = getDiscoveredModules()
-                local navY = winY + 44
-                if #allMods > 1 then
-                    local modX = winX + 95
-                    for _, mod in ipairs(allMods) do
-                        local btnW = math.max(90, #mod.name * 8 + 24)
-                        if inRect(modX, navY, btnW, 26) then
-                            if not mod.isSelf then
-                                switchBooth(mod)
-                                return
-                            end
-                        end
-                        modX = modX + btnW + 8
-                    end
-                    navY = navY + 34
-                end
-
-                -- Window Header Dragging Click
-                if inRect(winX, winY, winW - 50, 40) then
-                    _G.MeshLoaderBoothDragging = true
-                    _G.MeshLoaderBoothDragOffX = mx - winX
-                    _G.MeshLoaderBoothDragOffY = my - winY
-                    return
-                end
-
-                -- MAIN TABS
-                local tabW = math.floor((winW - 36) / 5)
-                for i = 1, 5 do
-                    if inRect(winX + 18 + (i - 1) * tabW, navY, tabW - 4, 32) then
-                        boothTab = i
-                        boothDraggingSlider = nil
-                        boothPresetInputActive = false
-                        boothHexInputActive = false
-                        boothSliderInputId = nil
-                        setPresetInputActive(false)
-                        if i == 5 and activeReg.refreshPresetList then activeReg.refreshPresetList() end
-                        return
-                    end
-                end
-
-                contentX = winX + 18
-                contentY = navY + 38
-                contentW = winW - 36
-                contentH = winH - (contentY - winY) - 18
+                modX = modX + btnW + 6
             end
+            
+            -- 2. TOP CENTER: Pill Bar Category Tabs Click
+            local pillW = math.floor(580 * hudScale)
+            local pillH = 44
+            local pillX = math.floor((scrW - pillW) / 2)
+            local pillY = 12
+            local tabW = math.floor((pillW - 16) / 5)
+            for i = 1, 5 do
+                local tx = pillX + 8 + (i - 1) * tabW
+                if inRect(tx, pillY + 4, tabW - 4, 36) then
+                    boothTab = i
+                    saveGlobalBoothState()
+                    boothDraggingSlider = nil
+                    boothPresetInputActive = false
+                    boothHexInputActive = false
+                    boothSliderInputId = nil
+                    setPresetInputActive(false)
+                    if i == 5 and activeReg.refreshPresetList then activeReg.refreshPresetList() end
+                    return
+                end
+            end
+            
+            -- 3. TOP RIGHT: Reset All & Close Click
+            local rBtnY = 14
+            local rBtnH = 32
+            local closeW = 32
+            local closeX = scrW - closeW - 24
+            if inRect(closeX, rBtnY, closeW, rBtnH) then
+                setBoothState(false)
+                return
+            end
+            
+            local resetBtnW = 100
+            local resetBtnX = closeX - resetBtnW - 8
+            if inRect(resetBtnX, rBtnY, resetBtnW, rBtnH) then
+                if activeReg and activeReg.resetAllSettings then
+                    activeReg.resetAllSettings()
+                end
+                return
+            end
+            
+            -- 4. BOTTOM CONTROLS HINT BAR CLICK
+            local hintY = scrH - 36
+            local hintW = math.floor(600 * hudScale)
+            local hintX = math.floor((scrW - hintW) / 2)
+            if inRect(hintX, hintY, hintW, 28) then
+                focusWorkshopCamera("overview")
+                return
+            end
+            
+            -- 5. 3D INTERACTIVE ACCESSORY PINS CLICK
+            if boothHoveredPin and (my < scrH - 140) then
+                boothTab = boothHoveredPin.tab
+                saveGlobalBoothState()
+                focusWorkshopCamera(boothHoveredPin.slot, boothHoveredPin.data)
+                if boothHoveredPin.slot == "part" and boothHoveredPin.data then
+                    boothSelectedPart = boothHoveredPin.data
+                end
+                return
+            end
+            
+            -- 6. LEFT FLOATING SIDEBAR BOUNDS
+            local sideW = math.floor(360 * hudScale)
+            local sideX = 24
+            local sideY = 68
+            local sideH = scrH - 120
+            
+            local contentX = sideX + 14
+            local contentY = sideY + 54
+            local contentW = sideW - 28
+            local contentH = sideH - 100
 
             -- TAB 1: Paint & Shaders Clicks
             if boothTab == 1 then
@@ -3574,34 +3168,19 @@ function _G.MeshLoaderUI.init(ctx)
                 end
                 table.sort(cmdList, function(a, b) return a.name < b.name end)
                 
-                local colX, colY, colW
-                local specX, specY, specW
-                
-                if isWorkshop then
-                    -- Left Sidebar: Color Group Cards Click
-                    local listY = contentY + 20
-                    for ci, _ in ipairs(cmdList) do
-                        if inRect(contentX, listY, contentW, 34) then
-                            boothSelectedCmd = ci
-                            return
-                        end
-                        listY = listY + 38
+                -- Left Sidebar: Color Group Cards Click
+                local listY = contentY + 20
+                for ci, _ in ipairs(cmdList) do
+                    if inRect(contentX, listY, contentW, 34) then
+                        boothSelectedCmd = ci
+                        return
                     end
+                    listY = listY + 38
+                end
                     
                     -- Left Sidebar: Paint Themes Click
                     listY = listY + 30
-                    local pearlPresets = {
-                        { name = "Midnight Purple", base = Color(60, 0, 90), pTint = Color(0, 255, 120), eTint = Color(255, 215, 0), pMult = 2.0, eMult = 1.2, pBoost = 2.5, pExp = 128, rBoost = 1.0, rExp = 8 },
-                        { name = "Mystic Cobra", base = Color(180, 0, 40), pTint = Color(255, 210, 0), eTint = Color(0, 200, 255), pMult = 2.2, eMult = 1.0, pBoost = 3.0, pExp = 64, rBoost = 0.8, rExp = 4 },
-                        { name = "Aqua Marine", base = Color(0, 160, 220), pTint = Color(220, 0, 255), eTint = Color(0, 255, 200), pMult = 1.8, eMult = 1.4, pBoost = 2.0, pExp = 100, rBoost = 0.5, rExp = 6 },
-                        { name = "Cyberpunk Neon", base = Color(15, 20, 40), pTint = Color(255, 0, 128), eTint = Color(0, 255, 240), pMult = 2.5, eMult = 1.8, pBoost = 4.0, pExp = 256, rBoost = 2.0, rExp = 16 },
-                        { name = "Super Pearl White", base = Color(245, 245, 250), pTint = Color(255, 215, 100), eTint = Color(120, 200, 255), pMult = 1.6, eMult = 1.5, pBoost = 1.5, pExp = 64, rBoost = 0.4, rExp = 4 },
-                        { name = "Candy Apple Red", base = Color(200, 10, 25), pTint = Color(255, 180, 50), eTint = Color(255, 200, 100), pMult = 2.2, eMult = 1.3, pBoost = 2.8, pExp = 128, rBoost = 0.6, rExp = 8 },
-                        { name = "Acid Lime", base = Color(10, 180, 40), pTint = Color(0, 255, 220), eTint = Color(200, 255, 50), pMult = 2.0, eMult = 1.2, pBoost = 2.2, pExp = 96, rBoost = 0.7, rExp = 6 },
-                        { name = "Stealth Matte Black", base = Color(15, 15, 18), pTint = Color(80, 80, 90), eTint = Color(40, 40, 50), pMult = 0.4, eMult = 0.2, pBoost = 0.3, pExp = 16, rBoost = 0.1, rExp = 2 },
-                        { name = "Factory Clean White", base = Color(255, 255, 255), pTint = Color(255, 255, 255), eTint = Color(255, 255, 255), pMult = 1.0, eMult = 1.0, pBoost = 1.0, pExp = 64, rBoost = 0.25, rExp = 4 }
-                    }
-                    for _, pp in ipairs(pearlPresets) do
+                    for _, pp in ipairs(STATIC_PEARL_PRESETS) do
                         if inRect(contentX, listY, contentW, 26) then
                             if #cmdList > 0 and cmdList[boothSelectedCmd] then
                                 local activeCmdLower = cmdList[boothSelectedCmd].lower
@@ -3632,26 +3211,60 @@ function _G.MeshLoaderUI.init(ctx)
                     local expY = contentY + contentH - 34
                     if inRect(contentX, expY, contentW, 30) then
                         local activeCmdLower = cmdList[boothSelectedCmd] and cmdList[boothSelectedCmd].lower or "body"
+                        local activeCmdName = cmdList[boothSelectedCmd] and cmdList[boothSelectedCmd].name or activeCmdLower
                         local st = activeReg.currentCommandColors[activeCmdLower] or {}
-                        local c = st.color or Color(255, 255, 255, 255)
-                        local pt = st.phongTint or Color(255, 255, 255, 255)
-                        local et = st.envMapTint or Color(255, 255, 255, 255)
-                        local hexCode = string.format("#%02X%02X%02X", c.r, c.g, c.b)
-                        local pMultVal = st.phongMult or 1
-                        local eMultVal = st.envMapMult or 1
+                        local sampleMesh = nil
+                        for _, m in ipairs(activeReg.config.meshes or {}) do
+                            if m.ColorCommand and m.ColorCommand:lower() == activeCmdLower then
+                                sampleMesh = m
+                                break
+                            end
+                        end
+                        local c = st.color or (sampleMesh and sampleMesh.ColorAndAlpha) or Color(255, 255, 255, 255)
+                        local pt = st.phongTint or (boothMatchSpecular and Color(c.r, c.g, c.b, 255)) or (sampleMesh and sampleMesh.ActivePhongTint) or Color(255, 255, 255, 255)
+                        local et = st.envMapTint or (boothMatchSpecular and Color(c.r, c.g, c.b, 255)) or (sampleMesh and sampleMesh.ActiveEnvMapTint) or Color(255, 255, 255, 255)
+                        local pMultVal = st.phongMult or (sampleMesh and sampleMesh.ActivePhongMult) or 1
+                        local eMultVal = st.envMapMult or (sampleMesh and sampleMesh.ActiveEnvMapMult) or 1
+                        local pBoostVal = st.phongBoost or (sampleMesh and tonumber(sampleMesh.PhongBoost)) or 1
+                        local pExpVal = math.floor(st.phongExp or (sampleMesh and tonumber(sampleMesh.PhongExp)) or 64)
+                        local rBoostVal = st.rimLightBoost or (sampleMesh and tonumber(sampleMesh.RimLightBoost)) or 0.25
+                        local rExpVal = math.floor(st.rimLightExp or (sampleMesh and tonumber(sampleMesh.RimLightExp)) or 4)
+                        local eConVal = st.envMapContrast ~= nil and st.envMapContrast or (sampleMesh and sampleMesh.EnvMapContrast ~= nil and tonumber(sampleMesh.EnvMapContrast)) or 1
+                        local eSatVal = st.envMapSaturation ~= nil and st.envMapSaturation or (sampleMesh and sampleMesh.EnvMapSaturation ~= nil and tonumber(sampleMesh.EnvMapSaturation)) or 1
+                        local eFreVal = st.envMapFresnel ~= nil and st.envMapFresnel or (sampleMesh and sampleMesh.EnvMapFresnel ~= nil and tonumber(sampleMesh.EnvMapFresnel)) or 1
+
                         local ptVec = Vector((pt.r / 255) * pMultVal, (pt.g / 255) * pMultVal, (pt.b / 255) * pMultVal)
                         local etVec = Vector((et.r / 255) * eMultVal, (et.g / 255) * eMultVal, (et.b / 255) * eMultVal)
-                        local chunk = string.format([=[
--- Paint & Shader Config Chunk for '%s'
-ColorAndAlpha = Color(%d, %d, %d, %d),
-PhongTint = Vector(%.3f, %.3f, %.3f),
-EnvMapShinyness = Vector(%.3f, %.3f, %.3f),
-PhongBoost = %.2f,
-PhongExp = %d,
-RimLightBoost = %.2f,
-RimLightExp = %d,
--- Chat Command: !paint %s
-]=], activeCmdLower, c.r, c.g, c.b, c.a or 255, ptVec[1], ptVec[2], ptVec[3], etVec[1], etVec[2], etVec[3], st.phongBoost or 1, math.floor(st.phongExp or 64), st.rimLightBoost or 0.25, math.floor(st.rimLightExp or 4), hexCode)
+                        local hexCode = string.format("#%02X%02X%02X", c.r, c.g, c.b)
+                        local ptHex = string.format("#%02X%02X%02X", pt.r, pt.g, pt.b)
+                        local etHex = string.format("#%02X%02X%02X", et.r, et.g, et.b)
+
+                        local outLines = {
+                            string.format("-- Paint & Shader Config Chunk for '%s'", activeCmdName),
+                            string.format("ColorAndAlpha = Color(%d, %d, %d, %d),", c.r, c.g, c.b, c.a or 255),
+                        }
+                        if math.abs(pMultVal - 1) > 0.001 then
+                            table.insert(outLines, string.format("PhongTint = Vector(%.4f, %.4f, %.4f) * %.2f, -- Color(%d,%d,%d) x %.2f", pt.r / 255, pt.g / 255, pt.b / 255, pMultVal, pt.r, pt.g, pt.b, pMultVal))
+                            table.insert(outLines, string.format("PhongMult = %.2f,", pMultVal))
+                        else
+                            table.insert(outLines, string.format("PhongTint = Vector(%.4f, %.4f, %.4f), -- Color(%d,%d,%d)", pt.r / 255, pt.g / 255, pt.b / 255, pt.r, pt.g, pt.b))
+                        end
+                        if math.abs(eMultVal - 1) > 0.001 then
+                            table.insert(outLines, string.format("EnvMapShinyness = Vector(%.4f, %.4f, %.4f) * %.2f, -- Color(%d,%d,%d) x %.2f", et.r / 255, et.g / 255, et.b / 255, eMultVal, et.r, et.g, et.b, eMultVal))
+                            table.insert(outLines, string.format("EnvMapMult = %.2f,", eMultVal))
+                        else
+                            table.insert(outLines, string.format("EnvMapShinyness = Vector(%.4f, %.4f, %.4f), -- Color(%d,%d,%d)", et.r / 255, et.g / 255, et.b / 255, et.r, et.g, et.b))
+                        end
+                        table.insert(outLines, string.format("PhongBoost = %.2f,", pBoostVal))
+                        table.insert(outLines, string.format("PhongExp = %d,", pExpVal))
+                        table.insert(outLines, string.format("RimLightBoost = %.2f,", rBoostVal))
+                        table.insert(outLines, string.format("RimLightExp = %d,", rExpVal))
+                        table.insert(outLines, string.format("EnvMapContrast = %.2f,", eConVal))
+                        table.insert(outLines, string.format("EnvMapSaturation = %.2f,", eSatVal))
+                        table.insert(outLines, string.format("EnvMapFresnel = %.2f,", eFreVal))
+                        table.insert(outLines, string.format("-- Chat Command: !%s %s | %s | %s | %.2f | %.2f", activeCmdLower, hexCode, ptHex, etHex, pMultVal, eMultVal))
+
+                        local chunk = table.concat(outLines, "\n") .. "\n"
                         print("\n==========================================")
                         print("[STARFALL PAINT & SHADER CONFIG CHUNK]")
                         print(chunk)
@@ -3667,49 +3280,47 @@ RimLightExp = %d,
                     local rightW = math.floor(380 * hudScale)
                     local rightX = scrW - rightW - 24
                     local rightY = 68
-                    colX = rightX + 16
-                    colY = rightY + 38
-                    colW = rightW - 32
-                    specX = colX
-                    specY = colY
-                    specW = colW
-                else
-                    -- Windowed Mode: Top group pills
-                    local gX = contentX + 110
-                    for ci = 1, #cmdList do
-                        if inRect(gX, contentY + 6, 110, 26) then
-                            boothSelectedCmd = ci
-                            return
-                        end
-                        gX = gX + 116
-                    end
-                    colX = contentX + 16
-                    colY = contentY + 42
-                    colW = math.floor(440 * hudScale)
-                    specX = colX + colW + 18
-                    specY = colY
-                    specW = contentW - (colW + 32)
-                end
+                    local colX = rightX + 16
+                    local colY = rightY + 38
+                    local colW = rightW - 32
+                    local specX = colX
+                    local specY = colY
+                    local specW = colW
                 
                 local activeCmdLower = cmdList[boothSelectedCmd] and cmdList[boothSelectedCmd].lower or "body"
                 local st = activeReg.currentCommandColors[activeCmdLower] or {}
                 local curCol = st.color or Color(255, 255, 255, 255)
                 
                 -- Hex Input Box Click
-                local hexBoxX = colX + 130
-                local hexBoxY = colY - 2
-                local hexBoxW = colW - 200
-                local hexBoxH = 26
+                local hexBoxW = lastHexBoxRect and lastHexBoxRect.w or 110
+                local hexBoxH = lastHexBoxRect and lastHexBoxRect.h or 26
+                local hexBoxX = lastHexBoxRect and lastHexBoxRect.x or (colX + colW - 60 - 10 - hexBoxW)
+                local hexBoxY = lastHexBoxRect and lastHexBoxRect.y or colY
                 if inRect(hexBoxX, hexBoxY, hexBoxW, hexBoxH) then
                     boothHexInput = string.format("#%02X%02X%02X", curCol.r, curCol.g, curCol.b)
                     boothHexInputActive = true
                     boothSliderInputId = nil
-                    boothPresetInputActive = false
-                    setPresetInputActive(true)
+                    setPresetInputActive(false)
+                    pcall(input.lockControls, true)
                     return
                 end
                 
                 if boothHexInputActive then
+                    local parsed = parseColorString(boothHexInput)
+                    if parsed and activeReg and activeReg.currentCommandColors then
+                        st.color = parsed
+                        if boothMatchSpecular then
+                            st.phongTint = Color(parsed.r, parsed.g, parsed.b, 255)
+                            st.envMapTint = Color(parsed.r, parsed.g, parsed.b, 255)
+                        end
+                        activeReg.currentCommandColors[activeCmdLower] = st
+                        for _, v in ipairs(activeReg.config.meshes or {}) do
+                            if v.ColorCommand and v.ColorCommand:lower() == activeCmdLower then
+                                activeReg.applyColorCommandUpdate(v, parsed, st.phongTint, st.envMapTint, st.phongMult, st.envMapMult, st.phongBoost, st.phongExp, st.rimLightBoost, st.rimLightExp)
+                            end
+                        end
+                        if activeReg.sendColorUpdate then activeReg.sendColorUpdate(activeCmdLower) end
+                    end
                     boothHexInputActive = false
                     setPresetInputActive(false)
                 end
@@ -3778,41 +3389,46 @@ RimLightExp = %d,
                     local dCol = defState and defState.color or Color(255, 255, 255, 255)
                     local dPT = defState and defState.phongTint or Color(255, 255, 255, 255)
                     local dET = defState and defState.envMapTint or Color(255, 255, 255, 255)
+                    local dPM = defState and defState.phongMult or 1
+                    local dEM = defState and defState.envMapMult or 1
                     local dPB = defState and defState.phongBoost or 1
                     local dPE = defState and defState.phongExp or 64
                     local dRB = defState and defState.rimLightBoost or 0.25
                     local dRE = defState and defState.rimLightExp or 4
+                    local dEC = defState and defState.envMapContrast ~= nil and defState.envMapContrast or 1
+                    local dES = defState and defState.envMapSaturation ~= nil and defState.envMapSaturation or 1
+                    local dEF = defState and defState.envMapFresnel ~= nil and defState.envMapFresnel or 1
                     
                     st.color = Color(dCol.r, dCol.g, dCol.b, dCol.a or 255)
                     st.phongTint = Color(dPT.r, dPT.g, dPT.b, 255)
                     st.envMapTint = Color(dET.r, dET.g, dET.b, 255)
-                    st.phongMult = 1
-                    st.envMapMult = 1
+                    st.phongMult = dPM
+                    st.envMapMult = dEM
                     st.phongBoost = dPB
                     st.phongExp = dPE
                     st.rimLightBoost = dRB
                     st.rimLightExp = dRE
+                    st.envMapContrast = dEC
+                    st.envMapSaturation = dES
+                    st.envMapFresnel = dEF
                     activeReg.currentCommandColors[activeCmdLower] = st
                     for _, v in ipairs(activeReg.config.meshes or {}) do
                         if v.ColorCommand and v.ColorCommand:lower() == activeCmdLower then
-                            activeReg.applyColorCommandUpdate(v, st.color, st.phongTint, st.envMapTint, 1, 1, dPB, dPE, dRB, dRE)
+                            activeReg.applyColorCommandUpdate(v, st.color, st.phongTint, st.envMapTint, dPM, dEM, dPB, dPE, dRB, dRE, dEC, dES, dEF)
                         end
                     end
                     if activeReg.sendColorUpdate then activeReg.sendColorUpdate(activeCmdLower) end
                     return
                 end
 
-                -- Sub-tabs Click: [ Pearl & Tints ] | [ Phong & RimLight ]
-                local subTabY = isWorkshop and (colY + 326) or specY
-                local subTabW = math.floor((specW - 16) / (isWorkshop and 2 or 3))
+                -- Sub-tabs Click: [ Pearl & Tints ] | [ Shaders & EnvMap ]
+                local subTabY = colY + 326
+                local subTabW = math.floor((specW - 16) / 2)
                 if inRect(specX, subTabY, subTabW, 26) then
                     boothSpecularMode = 1
                     return
                 elseif inRect(specX + subTabW + 8, subTabY, subTabW, 26) then
                     boothSpecularMode = 2
-                    return
-                elseif not isWorkshop and inRect(specX + (subTabW + 8) * 2, subTabY, subTabW, 26) then
-                    boothSpecularMode = 3
                     return
                 end
 
@@ -3820,86 +3436,51 @@ RimLightExp = %d,
                     local py = subTabY + 34
                     local pt = st.phongTint or Color(255, 255, 255, 255)
                     local sSliders = {
-                        { id = "phong_r", y = py + 26, val = pt.r },
-                        { id = "phong_g", y = py + 62, val = pt.g },
-                        { id = "phong_b", y = py + 98, val = pt.b },
-                        { id = "phong_mult", y = py + 134, val = st.phongMult or 1 },
+                        { id = "phong_r", y = py + 26, w = specW - 70, val = pt.r },
+                        { id = "phong_g", y = py + 62, w = specW - 70, val = pt.g },
+                        { id = "phong_b", y = py + 98, w = specW - 70, val = pt.b },
+                        { id = "phong_mult", y = py + 134, w = specW, val = st.phongMult or 1 },
                     }
                     for _, sDef in ipairs(sSliders) do
-                        if handleSliderClick(sDef.id, specX, sDef.y, specW - 70, sDef.val) then return end
+                        if handleSliderClick(sDef.id, specX, sDef.y, sDef.w, sDef.val) then return end
                     end
                     
                     local ey = py + 172
                     local et = st.envMapTint or Color(255, 255, 255, 255)
                     local eSliders = {
-                        { id = "envmap_r", y = ey + 26, val = et.r },
-                        { id = "envmap_g", y = ey + 62, val = et.g },
-                        { id = "envmap_b", y = ey + 98, val = et.b },
-                        { id = "envmap_mult", y = ey + 134, val = st.envMapMult or 1 },
+                        { id = "envmap_r", y = ey + 26, w = specW - 70, val = et.r },
+                        { id = "envmap_g", y = ey + 62, w = specW - 70, val = et.g },
+                        { id = "envmap_b", y = ey + 98, w = specW - 70, val = et.b },
+                        { id = "envmap_mult", y = ey + 134, w = specW, val = st.envMapMult or 1 },
                     }
                     for _, sDef in ipairs(eSliders) do
-                        if handleSliderClick(sDef.id, specX, sDef.y, specW - 70, sDef.val) then return end
+                        if handleSliderClick(sDef.id, specX, sDef.y, sDef.w, sDef.val) then return end
                     end
                 elseif boothSpecularMode == 2 then
-                    local py = subTabY + 34
+                    local py = subTabY + 32
+                    local ry = py + 98
+                    local ey = ry + 98
                     local shSliders = {
-                        { id = "phong_boost", y = py + 26, val = st.phongBoost or 1 },
-                        { id = "phong_exp", y = py + 64, val = st.phongExp or 64 },
-                        { id = "rim_boost", y = py + 146, val = st.rimLightBoost or 0.25 },
-                        { id = "rim_exp", y = py + 184, val = st.rimLightExp or 4 },
+                        { id = "phong_boost", y = py + 24, val = st.phongBoost or 1 },
+                        { id = "phong_exp", y = py + 58, val = st.phongExp or 64 },
+                        { id = "rim_boost", y = ry + 24, val = st.rimLightBoost or 0.25 },
+                        { id = "rim_exp", y = ry + 58, val = st.rimLightExp or 4 },
+                        { id = "envmap_contrast", y = ey + 24, val = st.envMapContrast ~= nil and st.envMapContrast or 1 },
+                        { id = "envmap_saturation", y = ey + 58, val = st.envMapSaturation ~= nil and st.envMapSaturation or 1 },
+                        { id = "envmap_fresnel", y = ey + 92, val = st.envMapFresnel ~= nil and st.envMapFresnel or 1 },
                     }
                     for _, sDef in ipairs(shSliders) do
                         if handleSliderClick(sDef.id, specX, sDef.y, specW, sDef.val) then return end
-                    end
-                elseif not isWorkshop and boothSpecularMode == 3 then
-                    -- Paint Themes click in Windowed Mode
-                    local pearlPresets = {
-                        { name = "Midnight Purple", base = Color(60, 0, 90), pTint = Color(0, 255, 120), eTint = Color(255, 215, 0), pMult = 2.0, eMult = 1.2, pBoost = 2.5, pExp = 128, rBoost = 1.0, rExp = 8 },
-                        { name = "Mystic Cobra", base = Color(180, 0, 40), pTint = Color(255, 210, 0), eTint = Color(0, 200, 255), pMult = 2.2, eMult = 1.0, pBoost = 3.0, pExp = 64, rBoost = 0.8, rExp = 4 },
-                        { name = "Aqua Marine", base = Color(0, 160, 220), pTint = Color(220, 0, 255), eTint = Color(0, 255, 200), pMult = 1.8, eMult = 1.4, pBoost = 2.0, pExp = 100, rBoost = 0.5, rExp = 6 },
-                        { name = "Cyberpunk Neon", base = Color(15, 20, 40), pTint = Color(255, 0, 128), eTint = Color(0, 255, 240), pMult = 2.5, eMult = 1.8, pBoost = 4.0, pExp = 256, rBoost = 2.0, rExp = 16 },
-                        { name = "Super Pearl White", base = Color(245, 245, 250), pTint = Color(255, 215, 100), eTint = Color(120, 200, 255), pMult = 1.6, eMult = 1.5, pBoost = 1.5, pExp = 64, rBoost = 0.4, rExp = 4 },
-                        { name = "Candy Apple Red", base = Color(200, 10, 25), pTint = Color(255, 180, 50), eTint = Color(255, 200, 100), pMult = 2.2, eMult = 1.3, pBoost = 2.8, pExp = 128, rBoost = 0.6, rExp = 8 },
-                        { name = "Acid Lime", base = Color(10, 180, 40), pTint = Color(0, 255, 220), eTint = Color(200, 255, 50), pMult = 2.0, eMult = 1.2, pBoost = 2.2, pExp = 96, rBoost = 0.7, rExp = 6 },
-                        { name = "Stealth Matte Black", base = Color(15, 15, 18), pTint = Color(80, 80, 90), eTint = Color(40, 40, 50), pMult = 0.4, eMult = 0.2, pBoost = 0.3, pExp = 16, rBoost = 0.1, rExp = 2 },
-                        { name = "Factory Clean White", base = Color(255, 255, 255), pTint = Color(255, 255, 255), eTint = Color(255, 255, 255), pMult = 1.0, eMult = 1.0, pBoost = 1.0, pExp = 64, rBoost = 0.25, rExp = 4 }
-                    }
-                    local py = subTabY + 38
-                    for _, pp in ipairs(pearlPresets) do
-                        if inRect(specX, py, specW, 30) then
-                            if #cmdList > 0 and cmdList[boothSelectedCmd] then
-                                local activeCmdLower = cmdList[boothSelectedCmd].lower
-                                local st = activeReg.currentCommandColors[activeCmdLower] or {}
-                                st.color = pp.base
-                                st.phongTint = pp.pTint
-                                st.envMapTint = pp.eTint
-                                st.phongMult = pp.pMult
-                                st.envMapMult = pp.eMult
-                                st.phongBoost = pp.pBoost
-                                st.phongExp = pp.pExp
-                                st.rimLightBoost = pp.rBoost
-                                st.rimLightExp = pp.rExp
-                                activeReg.currentCommandColors[activeCmdLower] = st
-                                for _, v in ipairs(activeReg.config.meshes or {}) do
-                                    if v.ColorCommand and v.ColorCommand:lower() == activeCmdLower then
-                                        activeReg.applyColorCommandUpdate(v, pp.base, pp.pTint, pp.eTint, pp.pMult, pp.eMult, pp.pBoost, pp.pExp, pp.rBoost, pp.rExp)
-                                    end
-                                end
-                                if activeReg.sendColorUpdate then activeReg.sendColorUpdate(activeCmdLower) end
-                            end
-                            return
-                        end
-                        py = py + 34
                     end
                 end
                 return
 
             -- TAB 2: Texture Swaps Clicks
             elseif boothTab == 2 then
-                local defX = isWorkshop and contentX or (contentX + 16)
+                local defX = contentX
                 local defY = contentY + 44
-                local defW = isWorkshop and contentW or (contentW - 32)
-                local defH = isWorkshop and 32 or 40
+                local defW = contentW
+                local defH = 32
                 if inRect(defX, defY, defW, defH) then
                     -- Reset all texture swaps
                     activeReg.activeWireSwaps = activeReg.activeWireSwaps or {}
@@ -3934,19 +3515,19 @@ RimLightExp = %d,
                     end
                 end
                 
-                local listY = contentY + (isWorkshop and 84 or 94)
-                local cardW = isWorkshop and contentW or (contentW - 48)
-                local cardX = isWorkshop and contentX or (contentX + 16)
+                local listY = contentY + 84
+                local cardW = contentW
+                local cardX = contentX
                 local curY = listY - (_G.MeshLoaderScrollSwaps or 0)
                 
                 for idx, sEntry in ipairs(swapList) do
                     local isDyn = type(sEntry.data) == "table" and (sEntry.data.dynamic == true or sEntry.data.dynamicMax ~= nil)
-                    local cardH = isDyn and (isWorkshop and 76 or 82) or (isWorkshop and 42 or 44)
+                    local cardH = isDyn and 76 or 42
                     
-                    local togW = isWorkshop and 54 or 90
-                    local togH = isWorkshop and 22 or 26
-                    local togX = cardX + cardW - togW - (isWorkshop and 6 or 8)
-                    local togY = curY + (isWorkshop and (isDyn and 5 or 10) or 8)
+                    local togW = 54
+                    local togH = 22
+                    local togX = cardX + cardW - togW - 6
+                    local togY = curY + (isDyn and 5 or 10)
                     
                     -- Toggle button click (or full card click for static swaps)
                     if inRect(togX, togY, togW, togH) or (not isDyn and inRect(cardX, curY, cardW, cardH)) then
@@ -4020,57 +3601,30 @@ RimLightExp = %d,
                     
                     -- Dynamic Slider drag & Reset click
                     if isDyn then
-                        if isWorkshop then
-                            local sliderW = cardW - 52
-                            local curDynVal = activeReg.activeWireSwaps and activeReg.activeWireSwaps[sEntry.name] or 0
-                            if handleSliderClick("dyn_" .. sEntry.name, cardX + 8, curY + 30, sliderW, curDynVal) then return end
-                            
-                            local rstX = cardX + cardW - 36
-                            local rstY = curY + 48
-                            if inRect(rstX, rstY, 30, 20) then
-                                activeReg.activeWireSwaps = activeReg.activeWireSwaps or {}
-                                activeReg.activeWireSwaps[sEntry.name] = 0
-                                if sEntry.data.input then activeReg.activeWireSwaps[sEntry.data.input] = 0 end
-                                for _, holo in ipairs(activeReg.spawnedHolograms or {}) do
-                                    if isValid(holo) and holo.MeshConfig and holo.MeshConfig.TextureSwaps and holo.MeshConfig.TextureSwaps[sEntry.name] then
-                                        holo.ActiveSwaps = holo.ActiveSwaps or {}
-                                        holo.ActiveSwaps[sEntry.name] = nil
-                                        activeReg.applyHoloSwaps(holo)
-                                    end
+                        local sliderW = cardW - 52
+                        local curDynVal = activeReg.activeWireSwaps and activeReg.activeWireSwaps[sEntry.name] or 0
+                        if handleSliderClick("dyn_" .. sEntry.name, cardX + 8, curY + 30, sliderW, curDynVal) then return end
+                        
+                        local rstX = cardX + cardW - 36
+                        local rstY = curY + 48
+                        if inRect(rstX, rstY, 30, 20) then
+                            activeReg.activeWireSwaps = activeReg.activeWireSwaps or {}
+                            activeReg.activeWireSwaps[sEntry.name] = 0
+                            if sEntry.data.input then activeReg.activeWireSwaps[sEntry.data.input] = 0 end
+                            for _, holo in ipairs(activeReg.spawnedHolograms or {}) do
+                                if isValid(holo) and holo.MeshConfig and holo.MeshConfig.TextureSwaps and holo.MeshConfig.TextureSwaps[sEntry.name] then
+                                    holo.ActiveSwaps = holo.ActiveSwaps or {}
+                                    holo.ActiveSwaps[sEntry.name] = nil
+                                    activeReg.applyHoloSwaps(holo)
                                 end
-                                if player() == owner() then
-                                    net.start("clientUpdateSwap")
-                                    net.writeString(sEntry.name)
-                                    net.writeFloat(0)
-                                    net.send()
-                                end
-                                return
                             end
-                        else
-                            local sliderW = cardW - 140
-                            local curDynVal = activeReg.activeWireSwaps and activeReg.activeWireSwaps[sEntry.name] or 0
-                            if handleSliderClick("dyn_" .. sEntry.name, cardX + 16, curY + 38, sliderW, curDynVal) then return end
-                            
-                            local rstX = cardX + 16 + sliderW + 10
-                            if inRect(rstX, curY + 44, 80, 24) then
-                                activeReg.activeWireSwaps = activeReg.activeWireSwaps or {}
-                                activeReg.activeWireSwaps[sEntry.name] = 0
-                                if sEntry.data.input then activeReg.activeWireSwaps[sEntry.data.input] = 0 end
-                                for _, holo in ipairs(activeReg.spawnedHolograms or {}) do
-                                    if isValid(holo) and holo.MeshConfig and holo.MeshConfig.TextureSwaps and holo.MeshConfig.TextureSwaps[sEntry.name] then
-                                        holo.ActiveSwaps = holo.ActiveSwaps or {}
-                                        holo.ActiveSwaps[sEntry.name] = nil
-                                        activeReg.applyHoloSwaps(holo)
-                                    end
-                                end
-                                if player() == owner() then
-                                    net.start("clientUpdateSwap")
-                                    net.writeString(sEntry.name)
-                                    net.writeFloat(0)
-                                    net.send()
-                                end
-                                return
+                            if player() == owner() then
+                                net.start("clientUpdateSwap")
+                                net.writeString(sEntry.name)
+                                net.writeFloat(0)
+                                net.send()
                             end
+                            return
                         end
                     end
                     curY = curY + cardH + 6
@@ -4081,52 +3635,31 @@ RimLightExp = %d,
                 local allM = activeReg.config.meshes or {}
                 local totalM = #allM
                 
-                local infoX, infoY, infoW, panelH
-                local trX, trY, trW
+                local infoX = contentX
+                local infoY = contentY
+                local infoW = contentW
+                local panelH = contentH
                 
-                if isWorkshop then
-                    infoX = contentX
-                    infoY = contentY
-                    infoW = contentW
-                    panelH = contentH
-                    
-                    if inRect(infoX + 4, infoY + 4, 28, 28) then
-                        boothSelectedMesh = (boothSelectedMesh > 1) and (boothSelectedMesh - 1) or totalM
-                        return
-                    elseif inRect(infoX + infoW - 32, infoY + 4, 28, 28) then
-                        boothSelectedMesh = (boothSelectedMesh < totalM) and (boothSelectedMesh + 1) or 1
-                        return
-                    end
-                    
-                    local rightW = math.floor(380 * hudScale)
-                    local rightX = scrW - rightW - 24
-                    local rightY = 68
-                    trX = rightX + 16
-                    trY = rightY + 38
-                    trW = rightW - 32
-                else
-                    if inRect(contentX + 16, contentY + 12, 38, 30) then
-                        boothSelectedMesh = (boothSelectedMesh > 1) and (boothSelectedMesh - 1) or totalM
-                        return
-                    elseif inRect(contentX + contentW - 54, contentY + 12, 38, 30) then
-                        boothSelectedMesh = (boothSelectedMesh < totalM) and (boothSelectedMesh + 1) or 1
-                        return
-                    end
-                    
-                    infoX = contentX + 16
-                    infoY = contentY + 54
-                    infoW = math.floor(450 * hudScale)
-                    panelH = contentH - 68
-                    trX = infoX + infoW + 18
-                    trY = contentY + 54
-                    trW = contentW - (infoW + 32)
+                if inRect(infoX + 4, infoY + 4, 28, 28) then
+                    boothSelectedMesh = (boothSelectedMesh > 1) and (boothSelectedMesh - 1) or totalM
+                    return
+                elseif inRect(infoX + infoW - 32, infoY + 4, 28, 28) then
+                    boothSelectedMesh = (boothSelectedMesh < totalM) and (boothSelectedMesh + 1) or 1
+                    return
                 end
+                
+                local rightW = math.floor(380 * hudScale)
+                local rightX = scrW - rightW - 24
+                local rightY = 68
+                local trX = rightX + 16
+                local trY = rightY + 38
+                local trW = rightW - 32
                 
                 local curM = allM[boothSelectedMesh]
                 if curM then
-                    local btnY = infoY + panelH - (isWorkshop and 120 or 110)
-                    local btnW = isWorkshop and (infoW - 8) or (infoW - 24)
-                    local bX = isWorkshop and (infoX + 4) or (infoX + 12)
+                    local btnY = infoY + panelH - 120
+                    local btnW = infoW - 8
+                    local bX = infoX + 4
 
                     -- Toggle Visibility
                     if inRect(bX, btnY, btnW, 26) then
@@ -4147,7 +3680,7 @@ RimLightExp = %d,
                         return
                     end
                     -- Toggle Fullbright
-                    if inRect(bX, btnY + (isWorkshop and 29 or 32), btnW, 26) then
+                    if inRect(bX, btnY + 29, btnW, 26) then
                         curM.SuppressEngineLighting = not curM.SuppressEngineLighting
                         for _, holo in ipairs(activeReg.spawnedHolograms or {}) do
                             if isValid(holo) and holo.MeshConfig == curM then
@@ -4162,7 +3695,7 @@ RimLightExp = %d,
                         return
                     end
                     -- Reset Transforms to defaults
-                    if inRect(bX, btnY + (isWorkshop and 58 or 64), btnW, 26) then
+                    if inRect(bX, btnY + 58, btnW, 26) then
                         local def = curM.DefaultConfig or {}
                         curM.offsetPos = def.offsetPos and Vector(def.offsetPos.x, def.offsetPos.y, def.offsetPos.z) or nil
                         curM.offsetAngle = def.offsetAngle and Angle(def.offsetAngle.p, def.offsetAngle.y, def.offsetAngle.r) or nil
@@ -4180,7 +3713,7 @@ RimLightExp = %d,
                         return
                     end
                     -- Export Chunk to Console & Clipboard
-                    if inRect(bX, btnY + (isWorkshop and 87 or 96), btnW, 28) then
+                    if inRect(bX, btnY + 87, btnW, 28) then
                         local lines = {}
                         table.insert(lines, "======== [Mesh Loader Submesh #" .. boothSelectedMesh .. " Config Chunk] ========")
                         table.insert(lines, "{\n    mdl = " .. string.format("%q", curM.mdl or "") .. ",\n    texture = " .. string.format("%q", curM.texture or "") .. ",")
@@ -4188,18 +3721,42 @@ RimLightExp = %d,
                         if curM.Parent then table.insert(lines, string.format("    Parent = %q,", curM.Parent)) end
                         if curM.Part then table.insert(lines, string.format("    Part = %q,\n    Variant = %d,", curM.Part, curM.Variant or 1)) end
                         if curM.Shader then table.insert(lines, string.format("    Shader = %q,", curM.Shader)) end
-                        if curM.PhongBoost then table.insert(lines, string.format("    PhongBoost = %.2f,", tonumber(curM.PhongBoost) or 1)) end
-                        if curM.PhongExp then table.insert(lines, string.format("    PhongExp = %d,", tonumber(curM.PhongExp) or 64)) end
-                        if curM.RimLightBoost then table.insert(lines, string.format("    RimLightBoost = %.2f,", tonumber(curM.RimLightBoost) or 0.25)) end
-                        if curM.RimLightExp then table.insert(lines, string.format("    RimLightExp = %d,", tonumber(curM.RimLightExp) or 4)) end
-                        if curM.PhongTint then
+                        if curM.PhongBoost ~= nil then table.insert(lines, string.format("    PhongBoost = %.2f,", tonumber(curM.PhongBoost) or 1)) end
+                        if curM.PhongExp ~= nil then table.insert(lines, string.format("    PhongExp = %d,", tonumber(curM.PhongExp) or 64)) end
+                        if curM.RimLightBoost ~= nil then table.insert(lines, string.format("    RimLightBoost = %.2f,", tonumber(curM.RimLightBoost) or 0.25)) end
+                        if curM.RimLightExp ~= nil then table.insert(lines, string.format("    RimLightExp = %d,", tonumber(curM.RimLightExp) or 4)) end
+                        if curM.EnvMapContrast ~= nil then table.insert(lines, string.format("    EnvMapContrast = %.2f,", tonumber(curM.EnvMapContrast) or 1)) end
+                        if curM.EnvMapSaturation ~= nil then table.insert(lines, string.format("    EnvMapSaturation = %.2f,", tonumber(curM.EnvMapSaturation) or 1)) end
+                        if curM.EnvMapFresnel ~= nil then table.insert(lines, string.format("    EnvMapFresnel = %.2f,", tonumber(curM.EnvMapFresnel) or 1)) end
+                        if curM.ActivePhongTint then
+                            local apt = curM.ActivePhongTint
+                            local apm = curM.ActivePhongMult or 1
+                            if math.abs(apm - 1) > 0.001 then
+                                table.insert(lines, string.format("    PhongTint = Vector(%.4f, %.4f, %.4f) * %.2f, -- Color(%d,%d,%d) x %.2f", apt.r / 255, apt.g / 255, apt.b / 255, apm, apt.r, apt.g, apt.b, apm))
+                                table.insert(lines, string.format("    PhongMult = %.2f,", apm))
+                            else
+                                table.insert(lines, string.format("    PhongTint = Vector(%.4f, %.4f, %.4f), -- Color(%d,%d,%d)", apt.r / 255, apt.g / 255, apt.b / 255, apt.r, apt.g, apt.b))
+                            end
+                        elseif curM.PhongTint then
                             local pt = curM.PhongTint
-                            table.insert(lines, string.format("    PhongTint = Vector(%.2f, %.2f, %.2f),", pt[1] or 1, pt[2] or 1, pt[3] or 1))
+                            local apm = curM.ActivePhongMult or 1
+                            table.insert(lines, string.format("    PhongTint = Vector(%.4f, %.4f, %.4f),", (pt[1] or 1) * apm, (pt[2] or 1) * apm, (pt[3] or 1) * apm))
                         end
-                        if curM.EnvMapShinyness then
+                        if curM.ActiveEnvMapTint then
+                            local aet = curM.ActiveEnvMapTint
+                            local aem = curM.ActiveEnvMapMult or 1
+                            if math.abs(aem - 1) > 0.001 then
+                                table.insert(lines, string.format("    EnvMapShinyness = Vector(%.4f, %.4f, %.4f) * %.2f, -- Color(%d,%d,%d) x %.2f", aet.r / 255, aet.g / 255, aet.b / 255, aem, aet.r, aet.g, aet.b, aem))
+                                table.insert(lines, string.format("    EnvMapMult = %.2f,", aem))
+                            else
+                                table.insert(lines, string.format("    EnvMapShinyness = Vector(%.4f, %.4f, %.4f), -- Color(%d,%d,%d)", aet.r / 255, aet.g / 255, aet.b / 255, aet.r, aet.g, aet.b))
+                            end
+                        elseif curM.EnvMapShinyness then
                             local es = curM.EnvMapShinyness
-                            table.insert(lines, string.format("    EnvMapShinyness = Vector(%.2f, %.2f, %.2f),", es[1] or 0.2, es[2] or 0.2, es[3] or 0.2))
+                            local aem = curM.ActiveEnvMapMult or 1
+                            table.insert(lines, string.format("    EnvMapShinyness = Vector(%.4f, %.4f, %.4f),", (es[1] or 0.2) * aem, (es[2] or 0.2) * aem, (es[3] or 0.2) * aem))
                         end
+                        if curM.SuppressEngineLighting then table.insert(lines, "    SuppressEngineLighting = true,") end
                         if curM.ColorAndAlpha then
                             local ca = curM.ColorAndAlpha
                             table.insert(lines, string.format("    ColorAndAlpha = Color(%d, %d, %d, %d),", ca.r or 255, ca.g or 255, ca.b or 255, ca.a or 255))
@@ -4336,8 +3893,12 @@ RimLightExp = %d,
                             local matchBtnY = trY + 306
                             if inRect(trX, matchBtnY, trW, 26) then
                                 local col = curM.ColorAndAlpha or curM.OriginalColor or Color(255, 255, 255, 255)
+                                local pM = curM.ActivePhongMult or 1
+                                local eM = curM.ActiveEnvMapMult or 1
                                 curM.ActivePhongTint = Color(col.r, col.g, col.b, 255)
                                 curM.ActiveEnvMapTint = Color(col.r, col.g, col.b, 255)
+                                curM.PhongTint = Vector((col.r / 255) * pM, (col.g / 255) * pM, (col.b / 255) * pM)
+                                curM.EnvMapShinyness = Vector((col.r / 255) * eM, (col.g / 255) * eM, (col.b / 255) * eM)
                                 if activeReg.applyMeshMaterialOverrides then activeReg.applyMeshMaterialOverrides(curM) end
                                 if activeReg and activeReg.sendSubmeshUpdate then
                                     activeReg.sendSubmeshUpdate(boothSelectedMesh)
@@ -4353,14 +3914,19 @@ RimLightExp = %d,
                                 curM.ColorAndAlpha = curM.OriginalColor and Color(curM.OriginalColor.r, curM.OriginalColor.g, curM.OriginalColor.b, curM.OriginalColor.a or 255) or Color(255, 255, 255, 255)
                                 local origP = curM.OriginalPhong or Vector(1, 1, 1)
                                 local origE = curM.OriginalEnvMap or Vector(0.2, 0.2, 0.2)
-                                curM.ActivePhongTint = Color(math.clamp(math.floor(origP[1] * 255), 0, 255), math.clamp(math.floor(origP[2] * 255), 0, 255), math.clamp(math.floor(origP[3] * 255), 0, 255), 255)
-                                curM.ActiveEnvMapTint = Color(math.clamp(math.floor(origE[1] * 255), 0, 255), math.clamp(math.floor(origE[2] * 255), 0, 255), math.clamp(math.floor(origE[3] * 255), 0, 255), 255)
-                                curM.ActivePhongMult = 1
-                                curM.ActiveEnvMapMult = 1
+                                curM.PhongTint = Vector(origP[1], origP[2], origP[3])
+                                curM.EnvMapShinyness = Vector(origE[1], origE[2], origE[3])
+                                curM.ActivePhongTint = curM.OriginalPhongTint and Color(curM.OriginalPhongTint.r, curM.OriginalPhongTint.g, curM.OriginalPhongTint.b, 255) or Color(math.clamp(math.floor(origP[1] * 255), 0, 255), math.clamp(math.floor(origP[2] * 255), 0, 255), math.clamp(math.floor(origP[3] * 255), 0, 255), 255)
+                                curM.ActiveEnvMapTint = curM.OriginalEnvMapTint and Color(curM.OriginalEnvMapTint.r, curM.OriginalEnvMapTint.g, curM.OriginalEnvMapTint.b, 255) or Color(math.clamp(math.floor(origE[1] * 255), 0, 255), math.clamp(math.floor(origE[2] * 255), 0, 255), math.clamp(math.floor(origE[3] * 255), 0, 255), 255)
+                                curM.ActivePhongMult = curM.OriginalPhongMult or 1
+                                curM.ActiveEnvMapMult = curM.OriginalEnvMapMult or 1
                                 curM.PhongBoost = curM.OriginalPhongBoost or 1
                                 curM.PhongExp = curM.OriginalPhongExp or 64
                                 curM.RimLightBoost = curM.OriginalRimLightBoost or 0.25
                                 curM.RimLightExp = curM.OriginalRimLightExp or 4
+                                curM.EnvMapContrast = curM.OriginalEnvMapContrast ~= nil and curM.OriginalEnvMapContrast or 1
+                                curM.EnvMapSaturation = curM.OriginalEnvMapSaturation ~= nil and curM.OriginalEnvMapSaturation or 1
+                                curM.EnvMapFresnel = curM.OriginalEnvMapFresnel ~= nil and curM.OriginalEnvMapFresnel or 1
                                 if activeReg.applyMeshMaterialOverrides then activeReg.applyMeshMaterialOverrides(curM) end
                                 if activeReg and activeReg.sendSubmeshUpdate then
                                     activeReg.sendSubmeshUpdate(boothSelectedMesh)
@@ -4391,12 +3957,17 @@ RimLightExp = %d,
                             
                         elseif curMatMode == 3 then
                             local py = trY + 98
-                            if handleSliderClick("sub_pb", trX, py + 26, trW, curM.PhongBoost or 1) then return end
-                            if handleSliderClick("sub_pe", trX, py + 62, trW, curM.PhongExp or 64) then return end
+                            if handleSliderClick("sub_pb", trX, py + 24, trW, curM.PhongBoost or 1) then return end
+                            if handleSliderClick("sub_pe", trX, py + 58, trW, curM.PhongExp or 64) then return end
                             
-                            local ry = py + 108
-                            if handleSliderClick("sub_rb", trX, ry + 26, trW, curM.RimLightBoost or 0.25) then return end
-                            if handleSliderClick("sub_re", trX, ry + 62, trW, curM.RimLightExp or 4) then return end
+                            local ry = py + 98
+                            if handleSliderClick("sub_rb", trX, ry + 24, trW, curM.RimLightBoost or 0.25) then return end
+                            if handleSliderClick("sub_re", trX, ry + 58, trW, curM.RimLightExp or 4) then return end
+
+                            local ey = ry + 98
+                            if handleSliderClick("sub_ec", trX, ey + 24, trW, curM.EnvMapContrast ~= nil and tonumber(curM.EnvMapContrast) or 1) then return end
+                            if handleSliderClick("sub_es", trX, ey + 58, trW, curM.EnvMapSaturation ~= nil and tonumber(curM.EnvMapSaturation) or 1) then return end
+                            if handleSliderClick("sub_ef", trX, ey + 92, trW, curM.EnvMapFresnel ~= nil and tonumber(curM.EnvMapFresnel) or 1) then return end
                         end
                     end
                 end
@@ -4409,10 +3980,10 @@ RimLightExp = %d,
                 end
                 table.sort(partList, function(a, b) return a.name < b.name end)
                 
-                local cardW = isWorkshop and contentW or (contentW - 32)
-                local listX = isWorkshop and contentX or (contentX + 16)
-                local listY = isWorkshop and contentY or (contentY + 20)
-                local cardH = isWorkshop and 74 or 54
+                local cardW = contentW
+                local listX = contentX
+                local listY = contentY
+                local cardH = 74
                 local curScroll = _G.MeshLoaderScrollParts or 0
                 local curY = listY - curScroll
                 
@@ -4422,86 +3993,43 @@ RimLightExp = %d,
                     local activeVar = activeReg.activePartVariants and (activeReg.activePartVariants[pName:lower()] or activeReg.activePartVariants[pName]) or 1
                     local isOff = (activeVar == 0)
                     
-                    if isWorkshop then
-                        local btnY = curY + 42
-                        local btnH = 24
-                        
-                        -- Prev [<]
-                        if inRect(listX + 10, btnY, 26, btnH) then
-                            local prevV = (activeVar <= 0) and maxV or ((activeVar == 1) and 0 or (activeVar - 1))
-                            activeReg.setPartVariant(pName, prevV)
-                            return
+                    local btnY = curY + 42
+                    local btnH = 24
+                    
+                    -- Prev [<]
+                    if inRect(listX + 10, btnY, 26, btnH) then
+                        local prevV = (activeVar <= 0) and maxV or ((activeVar == 1) and 0 or (activeVar - 1))
+                        activeReg.setPartVariant(pName, prevV)
+                        return
+                    end
+                    
+                    -- Badge (Cycle)
+                    local badgeW = cardW - 130
+                    local badgeX = listX + 38
+                    if inRect(badgeX, btnY, badgeW, btnH) then
+                        local nextV = (activeVar < maxV) and (activeVar + 1) or 0
+                        activeReg.setPartVariant(pName, nextV)
+                        return
+                    end
+                    
+                    -- Next [>]
+                    local nextX = listX + cardW - 90
+                    if inRect(nextX, btnY, 26, btnH) then
+                        local nextV = (activeVar < maxV) and (activeVar + 1) or 0
+                        activeReg.setPartVariant(pName, nextV)
+                        return
+                    end
+                    
+                    -- Toggle [ Equip / Off ]
+                    local togX = listX + cardW - 60
+                    local togW = 50
+                    if inRect(togX, btnY, togW, btnH) then
+                        local nextV = isOff and 1 or 0
+                        if isOff and not (pEntry.data.variants and pEntry.data.variants[1]) and maxV >= 2 then
+                            nextV = 2
                         end
-                        
-                        -- Badge (Cycle)
-                        local badgeW = cardW - 130
-                        local badgeX = listX + 38
-                        if inRect(badgeX, btnY, badgeW, btnH) then
-                            local nextV = (activeVar < maxV) and (activeVar + 1) or 0
-                            activeReg.setPartVariant(pName, nextV)
-                            return
-                        end
-                        
-                        -- Next [>]
-                        local nextX = listX + cardW - 90
-                        if inRect(nextX, btnY, 26, btnH) then
-                            local nextV = (activeVar < maxV) and (activeVar + 1) or 0
-                            activeReg.setPartVariant(pName, nextV)
-                            return
-                        end
-                        
-                        -- Toggle [ Equip / Off ]
-                        local togX = listX + cardW - 60
-                        local togW = 50
-                        if inRect(togX, btnY, togW, btnH) then
-                            local nextV = isOff and 1 or 0
-                            if isOff and not (pEntry.data.variants and pEntry.data.variants[1]) and maxV >= 2 then
-                                nextV = 2
-                            end
-                            activeReg.setPartVariant(pName, nextV)
-                            return
-                        end
-                    else
-                        local ctrlW = 320
-                        local ctrlX = listX + cardW - ctrlW - 16
-                        local btnY = curY + 12
-                        local btnH = 30
-                        
-                        -- Prev [<] Button
-                        if inRect(ctrlX, btnY, 32, btnH) then
-                            local prevV = (activeVar <= 0) and maxV or ((activeVar == 1) and 0 or (activeVar - 1))
-                            activeReg.setPartVariant(pName, prevV)
-                            return
-                        end
-                        
-                        -- Center Badge Click (Cycle Forward)
-                        local badgeW = 160
-                        local badgeX = ctrlX + 36
-                        if inRect(badgeX, btnY, badgeW, btnH) then
-                            local nextV = (activeVar < maxV) and (activeVar + 1) or 0
-                            activeReg.setPartVariant(pName, nextV)
-                            return
-                        end
-                        
-                        -- Next [>] Button
-                        local nextX = badgeX + badgeW + 4
-                        if inRect(nextX, btnY, 32, btnH) then
-                            local nextV = (activeVar < maxV) and (activeVar + 1) or 0
-                            activeReg.setPartVariant(pName, nextV)
-                            return
-                        end
-                        
-                        -- Toggle / Off Button
-                        local togX = nextX + 36 + 4
-                        local togW = 50
-                        if inRect(togX, btnY, togW, btnH) then
-                            local nextV = isOff and 1 or 0
-                            if isOff and not (pEntry.data.variants and pEntry.data.variants[1]) and maxV >= 2 then
-                                nextV = 2
-                            end
-                            activeReg.setPartVariant(pName, nextV)
-                            return
-                        end
+                        activeReg.setPartVariant(pName, nextV)
+                        return
                     end
                     
                     curY = curY + cardH + 8
@@ -4510,48 +4038,31 @@ RimLightExp = %d,
             -- TAB 5: Presets Clicks
             elseif boothTab == 5 then
                 local boothPresetsList = activeReg.cachedPresetsList or ((activeReg.refreshPresetList and activeReg.refreshPresetList()) or {})
-                local plistX, plistY, plistW, boxH
-                local saveX, saveY, saveW
-                
-                if isWorkshop then
-                    plistX = contentX
-                    plistY = contentY
-                    plistW = contentW
-                    boxH = contentH
-                    saveX = plistX
-                    saveY = plistY + boxH - 85
-                    saveW = plistW
-                else
-                    boxH = contentH - 40
-                    plistX = contentX + 16
-                    plistY = contentY + 20
-                    plistW = math.floor(440 * hudScale)
-                    saveX = plistX + plistW + 18
-                    saveY = contentY + 20
-                    saveW = contentW - (plistW + 32)
-                end
+                local plistX = contentX
+                local plistY = contentY
+                local plistW = contentW
+                local boxH = contentH
                 
                 local maxRows = #boothPresetsList
-                local listAreaH = isWorkshop and (boxH - 160) or (boxH - 95)
+                local listAreaH = boxH - 160
                 local totalPresetH = maxRows * 30
                 local maxScrollP = math.max(0, totalPresetH - listAreaH)
                 
                 for pi, pName in ipairs(boothPresetsList) do
-                    local py = plistY + (isWorkshop and 36 or 44) + (pi - 1) * 30 - (_G.MeshLoaderScrollPresets or 0)
+                    local py = plistY + 36 + (pi - 1) * 30 - (_G.MeshLoaderScrollPresets or 0)
                     local rowW = (maxScrollP > 0) and (plistW - 20) or plistW
-                    local rX = isWorkshop and plistX or (plistX + 8)
-                    if py >= plistY + 32 and py <= plistY + 36 + listAreaH and inRect(rX, py, rowW, 26) then
+                    if py >= plistY + 32 and py <= plistY + 36 + listAreaH and inRect(plistX, py, rowW, 26) then
                         boothSelectedPreset = pi
                         return
                     end
                 end
                 
-                local btnW = isWorkshop and math.floor((plistW - 12) / 3) or math.floor((plistW - 24) / 3)
-                local btnY = isWorkshop and (plistY + boxH - 120) or (plistY + boxH - 42)
+                local btnW = math.floor((plistW - 12) / 3)
+                local btnY = plistY + boxH - 120
                 local selName = boothPresetsList[boothSelectedPreset]
-                local bX1 = isWorkshop and plistX or (plistX + 8)
-                local bX2 = isWorkshop and (plistX + btnW + 6) or (plistX + 8 + btnW + 4)
-                local bX3 = isWorkshop and (plistX + (btnW + 6) * 2) or (plistX + 8 + (btnW + 4) * 2)
+                local bX1 = plistX
+                local bX2 = plistX + btnW + 6
+                local bX3 = plistX + (btnW + 6) * 2
                 
                 if inRect(bX1, btnY, btnW, 28) and selName then
                     activeReg.loadPreset(selName)
@@ -4566,9 +4077,9 @@ RimLightExp = %d,
                     return
                 end
                 
-                local sBoxX = isWorkshop and plistX or saveX
-                local sBoxY = isWorkshop and (plistY + boxH - 85) or saveY
-                local sBoxW = isWorkshop and plistW or saveW
+                local sBoxX = plistX
+                local sBoxY = plistY + boxH - 85
+                local sBoxW = plistW
 
                 -- Input Box Click
                 if inRect(sBoxX, sBoxY + 20, sBoxW, 28) then
@@ -4590,31 +4101,12 @@ RimLightExp = %d,
                 end
 
                 -- Factory Reset Button Click
-                local fResetY = isWorkshop and (sBoxY + 88) or (saveY + 295)
-                local fResetX = isWorkshop and sBoxX or (saveX + 16)
-                local fResetW = isWorkshop and sBoxW or (saveW - 32)
-                if inRect(fResetX, fResetY, fResetW, 28) then
+                local fResetY = sBoxY + 88
+                if inRect(sBoxX, fResetY, sBoxW, 28) then
                     if activeReg and activeReg.resetAllSettings then
                         activeReg.resetAllSettings()
                     end
                     return
-                end
-
-                if not isWorkshop and saveX then
-                    -- Quick Name Tags Click (2x3 Grid)
-                    local quickNames = { "Build 1", "Track Spec", "Street Spec", "Drift Spec", "Show Car", "Night Build" }
-                    local qBtnW = math.floor((saveW - 32 - 16) / 3)
-                    for i, qn in ipairs(quickNames) do
-                        local row = math.floor((i - 1) / 3)
-                        local col = (i - 1) % 3
-                        local qx = saveX + 16 + col * (qBtnW + 8)
-                        local qy = saveY + 188 + row * 32
-                        if inRect(qx, qy, qBtnW, 26) then
-                            boothPresetInput = qn
-                            setPresetInputActive(true)
-                            return
-                        end
-                    end
                 end
 
                 -- If clicked elsewhere inside Tab 5, unfocus
@@ -4625,10 +4117,10 @@ RimLightExp = %d,
                 print(Color(255, 100, 100), "[MeshLoader Booth Input Error]: ", inErr)
             end
         end
-    end)
+    end
 
-    -- Mouse Wheel Scrolling Hook for Booth Views (Only scrolls when cursor is over list area)
-    hook.add("mouseWheeled", "MeshLoader_BoothMouseWheel_" .. currentChipId, function(delta)
+    -- Mouse Wheel Scrolling Hook for Booth Views (bound only while open)
+    local function onBoothMouseWheel(delta)
         if not _G.MeshLoaderBoothOpen or not isBoothActiveOnMe then return end
         if not isValid(player()) then return end
         
@@ -4636,59 +4128,37 @@ RimLightExp = %d,
         if not scrH or scrH == 0 then scrH = 1080 end
         if not scrW or scrW == 0 then scrW = 1920 end
         local hudScale = math.clamp(scrH / 1080, 0.75, 1.75)
-        local isWorkshop = (_G.MeshLoaderBoothViewMode == "workshop")
         local mx, my = input.getCursorPos()
         if not mx or not my then return end
         
-        local contentX, contentY, contentW, contentH
-        if isWorkshop then
-            local sideW = math.floor(360 * hudScale)
-            local sideX = 24
-            local sideY = 68
-            local sideH = scrH - 120
-            contentX = sideX + 14
-            contentY = sideY + 54
-            contentW = sideW - 28
-            contentH = sideH - 100
-        else
-            local winW, winH = math.floor(1040 * hudScale), math.floor(700 * hudScale)
-            local winX = math.clamp(_G.MeshLoaderBoothWinX or math.floor((scrW - winW) / 2), 0, math.max(0, scrW - winW))
-            local winY = math.clamp(_G.MeshLoaderBoothWinY or math.floor((scrH - winH) / 2), 0, math.max(0, scrH - winH))
-            contentX = winX + 18
-            contentY = winY + 68
-            contentW = winW - 36
-            contentH = winH - 86
-        end
+        local sideW = math.floor(360 * hudScale)
+        local sideX = 24
+        local sideY = 68
+        local sideH = scrH - 120
+        local contentX = sideX + 14
+        local contentY = sideY + 54
+        local contentW = sideW - 28
+        local contentH = sideH - 100
         
         if boothTab == 2 then
-            local listX = isWorkshop and contentX or (contentX + 16)
-            local listY = contentY + (isWorkshop and 84 or 94)
-            local listW = isWorkshop and contentW or (contentW - 32)
-            local listH = contentH - (isWorkshop and 90 or 100)
-            if inRect(listX, listY, listW, listH) then
+            local listY = contentY + 84
+            local listH = contentH - 90
+            if inRect(contentX, listY, contentW, listH) then
                 _G.MeshLoaderScrollSwaps = math.max(0, (_G.MeshLoaderScrollSwaps or 0) - delta * 45)
             end
         elseif boothTab == 4 then
-            local listX = isWorkshop and contentX or (contentX + 16)
-            local listY = isWorkshop and contentY or (contentY + 20)
-            local listW = isWorkshop and contentW or (contentW - 32)
-            local listH = isWorkshop and contentH or (contentH - 40)
-            if inRect(listX, listY, listW, listH) then
+            if inRect(contentX, contentY, contentW, contentH) then
                 _G.MeshLoaderScrollParts = math.max(0, (_G.MeshLoaderScrollParts or 0) - delta * 45)
             end
         elseif boothTab == 5 then
-            local plistX = isWorkshop and contentX or (contentX + 16)
-            local plistY = isWorkshop and contentY or (contentY + 20)
-            local plistW = isWorkshop and contentW or math.floor((contentW - 48) / 2)
-            local plistH = isWorkshop and (contentH - 130) or (contentH - 40)
-            if inRect(plistX, plistY, plistW, plistH) then
+            if inRect(contentX, contentY, contentW, contentH - 130) then
                 _G.MeshLoaderScrollPresets = math.max(0, (_G.MeshLoaderScrollPresets or 0) - delta * 32)
             end
         end
-    end)
+    end
 
-    -- Character Typing Hook for Sliders, Hex Code, and Presets
-    hook.add("char", "MeshLoader_UnifiedBoothChar_" .. currentChipId, function(c)
+    -- Character Typing Hook for Sliders, Hex Code, and Presets (bound only while open)
+    local function onBoothChar(c)
         if not _G.MeshLoaderBoothOpen or not isBoothActiveOnMe then return end
         if not c or string.byte(c) < 32 then return end
         
@@ -4732,7 +4202,7 @@ RimLightExp = %d,
                 end
             end
         end
-    end)
+    end
 
     toggleBooth = function(targetArg)
         if player() ~= owner() or not isBoothEnabled then return end
@@ -4917,6 +4387,9 @@ RimLightExp = %d,
                             net.writeUInt(math.clamp(math.floor(st.phongExp or 64), 1, 2048), 12)
                             net.writeFloat(st.rimLightBoost or 0.25)
                             net.writeUInt(math.clamp(math.floor(st.rimLightExp or 4), 1, 2048), 12)
+                            net.writeFloat(st.envMapContrast ~= nil and st.envMapContrast or 1)
+                            net.writeFloat(st.envMapSaturation ~= nil and st.envMapSaturation or 1)
+                            net.writeFloat(st.envMapFresnel ~= nil and st.envMapFresnel or 1)
                             net.send()
                         end
                         print(Color(0, 255, 120), "[Mesh Loader] Applied paint ", Color(parsed.r, parsed.g, parsed.b), string.format("#%02X%02X%02X", parsed.r, parsed.g, parsed.b), Color(0, 255, 120), " to ", Color(255, 255, 255), targetCmd)
@@ -4981,7 +4454,7 @@ RimLightExp = %d,
     end)
 
     -- Ensure cursor is restored when chat is opened/closed while booth is open
-    hook.add("finishchat", "MeshLoader_RestoreCursorOnChatClose_" .. currentChipId, function()
+    local function onBoothFinishChat()
         if _G.MeshLoaderBoothOpen and isBoothActiveOnMe then
             timer.simple(0.05, function()
                 if _G.MeshLoaderBoothOpen and isBoothActiveOnMe then
@@ -4989,10 +4462,10 @@ RimLightExp = %d,
                 end
             end)
         end
-    end)
+    end
 
     -- Block gameplay binds (WASD movement, jumping, ducking, weapon slots) while menu is open
-    hook.add("playerbindpress", "MeshLoader_BlockPlayerBinds_" .. currentChipId, function(ply, bind, pressed)
+    local function onBoothBindPress(ply, bind, pressed)
         if not _G.MeshLoaderBoothOpen or not isBoothActiveOnMe then return end
         if not isValid(ply) or ply ~= player() then return end
         
@@ -5008,7 +4481,36 @@ RimLightExp = %d,
            or bLower:find("+use") or bLower:find("invnext") or bLower:find("invprev") or bLower:find("slot") then
             return true
         end
-    end)
+    end
+
+    local boothHooksBound = false
+    bindBoothActiveHooks = function()
+        if boothHooksBound then return end
+        boothHooksBound = true
+        hook.add("think", "MeshLoader_BoothInputLock_" .. currentChipId, onBoothThink)
+        hook.add("calcview", "MeshLoader_WorkshopCamera_" .. currentChipId, onBoothCalcView)
+        hook.add("mousewheeled", "MeshLoader_WorkshopZoom_" .. currentChipId, onBoothWorkshopZoom)
+        hook.add("drawhud", "MeshLoader_UnifiedBoothHUD_" .. currentChipId, onBoothDrawHUD)
+        hook.add("inputPressed", "MeshLoader_UnifiedBoothInputPressed_" .. currentChipId, onBoothInputPressed)
+        hook.add("mouseWheeled", "MeshLoader_BoothMouseWheel_" .. currentChipId, onBoothMouseWheel)
+        hook.add("char", "MeshLoader_UnifiedBoothChar_" .. currentChipId, onBoothChar)
+        hook.add("finishchat", "MeshLoader_RestoreCursorOnChatClose_" .. currentChipId, onBoothFinishChat)
+        hook.add("playerbindpress", "MeshLoader_BlockPlayerBinds_" .. currentChipId, onBoothBindPress)
+    end
+
+    unbindBoothActiveHooks = function()
+        if not boothHooksBound then return end
+        boothHooksBound = false
+        hook.remove("think", "MeshLoader_BoothInputLock_" .. currentChipId)
+        hook.remove("calcview", "MeshLoader_WorkshopCamera_" .. currentChipId)
+        hook.remove("mousewheeled", "MeshLoader_WorkshopZoom_" .. currentChipId)
+        hook.remove("drawhud", "MeshLoader_UnifiedBoothHUD_" .. currentChipId)
+        hook.remove("inputPressed", "MeshLoader_UnifiedBoothInputPressed_" .. currentChipId)
+        hook.remove("mouseWheeled", "MeshLoader_BoothMouseWheel_" .. currentChipId)
+        hook.remove("char", "MeshLoader_UnifiedBoothChar_" .. currentChipId)
+        hook.remove("finishchat", "MeshLoader_RestoreCursorOnChatClose_" .. currentChipId)
+        hook.remove("playerbindpress", "MeshLoader_BlockPlayerBinds_" .. currentChipId)
+    end
 end
 
 end -- CLIENT

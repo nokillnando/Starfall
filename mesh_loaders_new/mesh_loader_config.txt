@@ -7,6 +7,11 @@ dofile("mesh_loaders_new/mesh_loader_core.txt")
 
 --[[
 
+V2.21
+    Compatibility updates with Core & UI V2.26
+    Added global & per-mesh CubeMapTexture and DefaultCubeMap config options with automatic map-cubemap fallback
+    Added PhongMult and EnvMapMult optional config fields for exact tint/multiplier round-tripping with Booth exports
+
 V2.19
     Added in-game '!booth' Live Vehicle Editor & Configurator HUD with mouse interaction
     Added vehicle-isolated Preset management system (!savepreset, !loadpreset, !listpresets, !delpreset)
@@ -143,7 +148,8 @@ Now that this has been said, go scroll down
     EnvMapSaturation,---------------Same as above, try fiddling with these
     PhongFresnelRange,--------------Try fiddling, works with BaseMapAlphaPhongMask on, only
     EnableHalfLambert---------------See valve wiki
-    CubeMapTexture------------------Which material will the cubemap be based of?
+    CubeMapTexture------------------Cubemap source to use: "models/shiny" (or "auto") for map cubemaps, "default" to force DefaultCubeMap, a .vmt material name, a direct cubemap .vtf path (e.g. "editor/cubemap"), or a .vtf URL
+    DefaultCubeMap------------------Fallback cubemap used when the map has no cubemaps (engine/defaultcubemap) or when CubeMapTexture = "default" (default: "editor/cubemap"). Accepts a .vtf path, .vmt material, or .vtf URL
     EnvMapFresnel-------------------Try fiddling with it
     UseIngameBumpMapp---------------Use in-game texture instead of a custom one
     BumpMapTexture------------------Self explanatory
@@ -532,7 +538,7 @@ Now that this has been said, go scroll down
     ]]--
 --############################################################################################################################################
 --Actual things to change
-local ConfigVersion = "2.20"
+local ConfigVersion = "2.21"
 local meshName = "Body - Main" --Just the chip name when finished
 local globalScale = Vector(1) -- Scale all meshes added by this amount, or add a scale vector to individual meshes
 local offsetPos = Vector(0, 0, 0) -- Offsets are relative to chip/base
@@ -554,6 +560,8 @@ local AllowCheckVersion = true  -- Set to false to disable online version checki
 local UpdateRate = 33           -- Network update frequency (Hz)
 local DownloadImages = true     -- Set to true to bypass texture limits by downloading png/jpg to temp (can also be set per-submesh using DownloadImage = false/true)
 local EnableBooth = true        -- Set to false to disable the booth configurator on this chip (e.g. for auxiliary or wheel chips)
+local CubeMapTexture = "models/shiny"   -- Cubemap to use: "models/shiny" (or "auto") for map cubemaps, "default" to force DefaultCubeMap, a .vmt material, a cubemap .vtf path (e.g. "editor/cubemap"), or a .vtf URL
+local DefaultCubeMap = "engine/defaultcubemap" -- Fallback cubemap when the map has no cubemaps (engine/defaultcubemap) or when CubeMapTexture = "default". Accepts a .vtf path, .vmt material, or .vtf URL
 
 -- scale parameters can be added optionally for individual meshes, can leave them out if they aren't used
 local meshes = {
@@ -605,7 +613,8 @@ local function getDefaultConfig()
         texture = "models/debug/debugwhite",
         Material = "",
         UseModTexture = true,
-        CubeMapTexture = "models/shiny",
+        CubeMapTexture = CubeMapTexture,
+        DefaultCubeMap = DefaultCubeMap,
         ColorAndAlpha = Color(255, 255, 255, 255),
         UseEnvMapSpecularReflections = true,
         EnvMapShinyness = Vector(0.2, 0.2, 0.2),
@@ -655,8 +664,7 @@ local function mergeConfig(userConfig)
         error("MDL parameter is required")
     end
     
-    local defaultConfig = getDefaultConfig()
-    local finalConfig = table.copy(defaultConfig)
+    local finalConfig = getDefaultConfig()
     
     -- Merge everything from user config, overwriting defaults or adding new params
     for k, v in pairs(userConfig) do
@@ -735,6 +743,8 @@ if _G.MeshLoaderCore then
         UpdateRate = UpdateRate,
         DownloadImages = DownloadImages,
         EnableBooth = EnableBooth,
+        CubeMapTexture = CubeMapTexture,
+        DefaultCubeMap = DefaultCubeMap,
         meshName = meshName,
         globalScale = globalScale,
         offsetPos = offsetPos,

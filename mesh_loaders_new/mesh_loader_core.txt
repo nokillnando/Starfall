@@ -3,11 +3,28 @@
 --@shared
 --@include mesh_loaders_new/mesh_loader_ui.txt
 
-local Version = "2.24"
+local Version = "2.26"
 
 --[[
 
     Changelog:
+V2.26
+    Cubemaps, EnvMap Shaders & Cleanup:
+    - Added configurable CubeMapTexture & DefaultCubeMap support (.vmt materials, direct .vtf cubemap paths, remote .vtf URLs, HDR auto-selection, and automatic fallback when a map has no cubemaps via models/shiny)
+    - Added live EnvMapContrast, EnvMapSaturation, and EnvMapFresnel support across ColorCommands, Submesh overrides, Presets, and network sync
+    - Added PhongMult / EnvMapMult tint unpacking so exported Paint & Submesh configs reload with exact RGB tints and multipliers
+    - Removed unused 2D booth position net handler (clientUpdateBoothPos / syncBoothPos) and legacy booth UI locals
+
+V2.25
+    Major CPU & multi-chip quota optimization pass:
+    - Added player-total and per-tick CPU budget throttling (quotaTotalAverage/quotaTotalUsed/quotaUsed) to mesh building, spawning, and texture loading
+    - Replaced unyielded OBJ bounds scanner with fast yield-aware vertex scan (eliminates string.split GC spikes) and deduplicated identical OBJ builds/bounds
+    - Cached material.createFromImage textures by path and routed all texture callbacks through a quota-throttled queue (fixes timer.lua CPU usage exceeded errors)
+    - Skipped loading/initializing Booth UI and version checks for non-owner clients; lazy-bound interactive UI hooks only while !booth is open
+    - Dynamically attached PreDrawOpaqueRenderables (skipping depth/skybox passes), wheel blur timer, and parent reconciliation timer only when needed
+    - Throttled progress hologram RenderTarget redraws to 10Hz and auto-cleaned unused progress hooks
+    - Reduced server-side constrained entity BFS frequency and restricted vehicle entity list sync to owner only
+
 V2.23
     Added 'Reset to Chip Defaults' button in Paint & Shaders to restore colors/phong/envmap from the original chip config
     Added multi-chip inter-process communication (IPC) booth switcher for seamless module swapping across chips
@@ -137,21 +154,9 @@ if CLIENT then
     local defaultCommandColors = {}
     local registeredColorCommands = {}
     
-    -- In-Game Booth UI State
+    -- In-Game Preset State
     local W, G, R = Color(255, 255, 255), Color(0, 255, 100), Color(255, 50, 50)
-    local boothOpen = false
-    local boothTab = 1
-    local boothSelectedCmd = 1
-    local boothSelectedMesh = 1
-    local boothDraggingSlider = nil
-    local boothPresetInput = ""
-    local boothPresetInputActive = false
-    local lastPresetCharTime = 0
     local boothPresetsList = {}
-    local boothHexInput = ""
-    local boothHexInputActive = false
-    local boothSliderInputId = nil
-    local boothSliderInputVal = ""
 
     local function parseColorString(str)
         if not str or str == "" then return nil end
@@ -192,7 +197,7 @@ if CLIENT then
 
     -- Global Font Cache (Prevents "You have reached the max created fonts!" error across multiple chips/reloads)
     _G.MeshLoaderFontCache = _G.MeshLoaderFontCache or {}
-    local updateHoloTransforms, applyHoloSwaps, sendColorUpdate, setPresetInputActive, decoupleSubmeshMaterial, relinkSubmeshMaterial, sendSubmeshUpdate
+    local updateHoloTransforms, applyHoloSwaps, sendColorUpdate, decoupleSubmeshMaterial, relinkSubmeshMaterial, sendSubmeshUpdate
     local function getSafeFont(fontName, size, weight, antialias, fallback)
         local key = string.format("%s_%d_%d_%s", fontName, size or 14, weight or 400, antialias and "1" or "0")
         if _G.MeshLoaderFontCache[key] then
@@ -255,7 +260,7 @@ if CLIENT then
         return v.ColorCommand:lower() == (cmdLower or ""):lower()
     end
     
-    local function applyColorCommandUpdate(v, newColor, phongTint, envMapTint, phongMult, envMapMult, phongBoost, phongExp, rimLightBoost, rimLightExp)
+    local function applyColorCommandUpdate(v, newColor, phongTint, envMapTint, phongMult, envMapMult, phongBoost, phongExp, rimLightBoost, rimLightExp, envMapContrast, envMapSaturation, envMapFresnel)
         if not v then return end
         
         newColor = newColor or v.ColorAndAlpha or v.OriginalColor or Color(255, 255, 255, 255)
@@ -286,6 +291,18 @@ if CLIENT then
         if rimLightExp ~= nil then
             v.RimLightExp = rimLightExp
             if v.mat and v.mat.setFloat then v.mat:setFloat("$rimlightexponent", tonumber(rimLightExp) or 4) end
+        end
+        if envMapContrast ~= nil then
+            v.EnvMapContrast = envMapContrast
+            if v.mat and v.mat.setFloat then v.mat:setFloat("$envmapcontrast", tonumber(envMapContrast) or 0) end
+        end
+        if envMapSaturation ~= nil then
+            v.EnvMapSaturation = envMapSaturation
+            if v.mat and v.mat.setFloat then v.mat:setFloat("$envmapsaturation", tonumber(envMapSaturation) or 1) end
+        end
+        if envMapFresnel ~= nil then
+            v.EnvMapFresnel = envMapFresnel
+            if v.mat and v.mat.setFloat then v.mat:setFloat("$envmapfresnel", tonumber(envMapFresnel) or 1) end
         end
         
         for _, holo in ipairs(spawnedHolograms) do
@@ -371,7 +388,9 @@ if CLIENT then
             if v.ActivePhongTint then
                 local pt = v.ActivePhongTint
                 local pM = v.ActivePhongMult or 1
-                v.mat:setVector("$phongtint", Vector((pt.r / 255) * pM, (pt.g / 255) * pM, (pt.b / 255) * pM))
+                local pVec = Vector((pt.r / 255) * pM, (pt.g / 255) * pM, (pt.b / 255) * pM)
+                v.PhongTint = pVec
+                v.mat:setVector("$phongtint", pVec)
             elseif v.PhongTint then
                 local pM = v.ActivePhongMult or 1
                 if type(v.PhongTint) == "Vector" then
@@ -381,7 +400,9 @@ if CLIENT then
             if v.ActiveEnvMapTint then
                 local et = v.ActiveEnvMapTint
                 local eM = v.ActiveEnvMapMult or 1
-                v.mat:setVector("$envmaptint", Vector((et.r / 255) * eM, (et.g / 255) * eM, (et.b / 255) * eM))
+                local eVec = Vector((et.r / 255) * eM, (et.g / 255) * eM, (et.b / 255) * eM)
+                v.EnvMapShinyness = eVec
+                v.mat:setVector("$envmaptint", eVec)
             elseif v.EnvMapShinyness then
                 local eM = v.ActiveEnvMapMult or 1
                 if type(v.EnvMapShinyness) == "Vector" then
@@ -538,7 +559,10 @@ if CLIENT then
                 phongBoost = state.phongBoost or 1,
                 phongExp = state.phongExp or 64,
                 rimLightBoost = state.rimLightBoost or 0.25,
-                rimLightExp = state.rimLightExp or 4
+                rimLightExp = state.rimLightExp or 4,
+                envMapContrast = state.envMapContrast ~= nil and state.envMapContrast or 1,
+                envMapSaturation = state.envMapSaturation ~= nil and state.envMapSaturation or 1,
+                envMapFresnel = state.envMapFresnel ~= nil and state.envMapFresnel or 1
             }
         end
 
@@ -562,6 +586,9 @@ if CLIENT then
                 phongExp = v.PhongExp or 64,
                 rimLightBoost = v.RimLightBoost or 0.25,
                 rimLightExp = v.RimLightExp or 4,
+                envMapContrast = v.EnvMapContrast ~= nil and v.EnvMapContrast or 1,
+                envMapSaturation = v.EnvMapSaturation ~= nil and v.EnvMapSaturation or 1,
+                envMapFresnel = v.EnvMapFresnel ~= nil and v.EnvMapFresnel or 1,
                 hidden = (v.hidden == true),
                 suppressLighting = (v.SuppressEngineLighting == true),
                 offsetPos = v.offsetPos and { v.offsetPos[1], v.offsetPos[2], v.offsetPos[3] } or nil,
@@ -631,6 +658,9 @@ if CLIENT then
                 local pExp = cData.phongExp or 64
                 local rBoost = cData.rimLightBoost or 0.25
                 local rExp = cData.rimLightExp or 4
+                local eCon = cData.envMapContrast
+                local eSat = cData.envMapSaturation
+                local eFre = cData.envMapFresnel
                 
                 currentCommandColors[cmdLower] = {
                     color = col,
@@ -641,12 +671,15 @@ if CLIENT then
                     phongBoost = pBoost,
                     phongExp = pExp,
                     rimLightBoost = rBoost,
-                    rimLightExp = rExp
+                    rimLightExp = rExp,
+                    envMapContrast = eCon,
+                    envMapSaturation = eSat,
+                    envMapFresnel = eFre
                 }
                 
                 for _, v in ipairs(activeConfig and activeConfig.meshes or {}) do
                     if v.ColorCommand and v.ColorCommand:lower() == cmdLower then
-                        applyColorCommandUpdate(v, col, pTint, eTint, cData.phongMult or 1, cData.envMapMult or 1, pBoost, pExp, rBoost, rExp)
+                        applyColorCommandUpdate(v, col, pTint, eTint, cData.phongMult or 1, cData.envMapMult or 1, pBoost, pExp, rBoost, rExp, eCon, eSat, eFre)
                     end
                 end
                 if sendColorUpdate then
@@ -709,6 +742,9 @@ if CLIENT then
                     v.PhongExp = sData.phongExp or v.PhongExp or 64
                     v.RimLightBoost = sData.rimLightBoost or v.RimLightBoost or 0.25
                     v.RimLightExp = sData.rimLightExp or v.RimLightExp or 4
+                    if sData.envMapContrast ~= nil then v.EnvMapContrast = sData.envMapContrast end
+                    if sData.envMapSaturation ~= nil then v.EnvMapSaturation = sData.envMapSaturation end
+                    if sData.envMapFresnel ~= nil then v.EnvMapFresnel = sData.envMapFresnel end
                     v.hidden = (sData.hidden == true)
                     v.SuppressEngineLighting = (sData.suppressLighting == true)
                     
@@ -818,12 +854,15 @@ if CLIENT then
                         color = Color(def.color.r, def.color.g, def.color.b, def.color.a or 255),
                         phongTint = def.phongTint and Color(def.phongTint.r, def.phongTint.g, def.phongTint.b, 255) or nil,
                         envMapTint = def.envMapTint and Color(def.envMapTint.r, def.envMapTint.g, def.envMapTint.b, 255) or nil,
-                        phongMult = 1,
-                        envMapMult = 1,
+                        phongMult = def.phongMult or 1,
+                        envMapMult = def.envMapMult or 1,
                         phongBoost = def.phongBoost or 1,
                         phongExp = def.phongExp or 64,
                         rimLightBoost = def.rimLightBoost or 0.25,
-                        rimLightExp = def.rimLightExp or 4
+                        rimLightExp = def.rimLightExp or 4,
+                        envMapContrast = def.envMapContrast ~= nil and def.envMapContrast or 1,
+                        envMapSaturation = def.envMapSaturation ~= nil and def.envMapSaturation or 1,
+                        envMapFresnel = def.envMapFresnel ~= nil and def.envMapFresnel or 1
                     }
                 else
                     currentCommandColors[cmdLower] = {
@@ -835,7 +874,10 @@ if CLIENT then
                         phongBoost = 1,
                         phongExp = 64,
                         rimLightBoost = 0.25,
-                        rimLightExp = 4
+                        rimLightExp = 4,
+                        envMapContrast = 1,
+                        envMapSaturation = 1,
+                        envMapFresnel = 1
                     }
                 end
                 
@@ -845,12 +887,15 @@ if CLIENT then
                         v.ColorAndAlpha = Color(st.color.r, st.color.g, st.color.b, st.color.a or 255)
                         v.ActivePhongTint = st.phongTint
                         v.ActiveEnvMapTint = st.envMapTint
-                        v.ActivePhongMult = 1
-                        v.ActiveEnvMapMult = 1
+                        v.ActivePhongMult = st.phongMult or 1
+                        v.ActiveEnvMapMult = st.envMapMult or 1
                         v.PhongBoost = st.phongBoost
                         v.PhongExp = st.phongExp
                         v.RimLightBoost = st.rimLightBoost
                         v.RimLightExp = st.rimLightExp
+                        v.EnvMapContrast = st.envMapContrast
+                        v.EnvMapSaturation = st.envMapSaturation
+                        v.EnvMapFresnel = st.envMapFresnel
                         applyMeshMaterialOverrides(v)
                     end
                 end
@@ -895,12 +940,15 @@ if CLIENT then
             v.PhongExp = def.PhongExp or v.OriginalPhongExp or 64
             v.RimLightBoost = def.RimLightBoost or v.OriginalRimLightBoost or 0.25
             v.RimLightExp = def.RimLightExp or v.OriginalRimLightExp or 4
+            v.EnvMapContrast = def.EnvMapContrast ~= nil and def.EnvMapContrast or (v.OriginalEnvMapContrast ~= nil and v.OriginalEnvMapContrast or 1)
+            v.EnvMapSaturation = def.EnvMapSaturation ~= nil and def.EnvMapSaturation or (v.OriginalEnvMapSaturation ~= nil and v.OriginalEnvMapSaturation or 1)
+            v.EnvMapFresnel = def.EnvMapFresnel ~= nil and def.EnvMapFresnel or (v.OriginalEnvMapFresnel ~= nil and v.OriginalEnvMapFresnel or 1)
             v.PhongTint = def.PhongTint and Vector(def.PhongTint.x, def.PhongTint.y, def.PhongTint.z) or v.OriginalPhong
             v.EnvMapShinyness = def.EnvMapShinyness and Vector(def.EnvMapShinyness.x, def.EnvMapShinyness.y, def.EnvMapShinyness.z) or v.OriginalEnvMap
-            v.ActivePhongMult = 1
-            v.ActiveEnvMapMult = 1
-            v.ActivePhongTint = nil
-            v.ActiveEnvMapTint = nil
+            v.ActivePhongMult = v.OriginalPhongMult or 1
+            v.ActiveEnvMapMult = v.OriginalEnvMapMult or 1
+            v.ActivePhongTint = v.OriginalPhongTint and Color(v.OriginalPhongTint.r, v.OriginalPhongTint.g, v.OriginalPhongTint.b, 255) or nil
+            v.ActiveEnvMapTint = v.OriginalEnvMapTint and Color(v.OriginalEnvMapTint.r, v.OriginalEnvMapTint.g, v.OriginalEnvMapTint.b, 255) or nil
             applyMeshMaterialOverrides(v)
         end
         
@@ -918,12 +966,6 @@ if CLIENT then
     end
 
     local function resetAllSettings()
-        boothDraggingSlider = nil
-        boothSliderInputId = nil
-        boothHexInputActive = false
-        boothPresetInputActive = false
-        if setPresetInputActive then setPresetInputActive(false) end
-
         -- Broadcast reset across all registered vehicle modules / chips
         if _G.MeshLoaderRegistry and next(_G.MeshLoaderRegistry) then
             for chipId, reg in pairs(_G.MeshLoaderRegistry) do
@@ -945,14 +987,35 @@ if CLIENT then
         return true
     end
 
+    local cachedClientSteamID64 = nil
+    local cachedCanWriteTemp = nil
+
+    local function hasCpuBudget(usedFrac, avgFrac, totalFrac)
+        local c = chip()
+        if not isValid(c) then return false end
+        local qMax = c:getQuotaMax()
+        if not qMax or qMax <= 0 then return true end
+        local uFrac = usedFrac or 0.25
+        local aFrac = avgFrac or uFrac
+        local tFrac = totalFrac or 0.70
+        if c:getQuotaUsed() >= qMax * uFrac then return false end
+        if c:getQuotaAverage() >= qMax * aFrac then return false end
+        if quotaTotalUsed and quotaTotalUsed() >= qMax * tFrac then return false end
+        if quotaTotalAverage and quotaTotalAverage() >= qMax * tFrac then return false end
+        return true
+    end
+
     local function getClientSteamID64()
+        if cachedClientSteamID64 then return cachedClientSteamID64 end
         local own = owner()
         if isValid(own) and own.getSteamID64 then
-            return own:getSteamID64(false)
+            cachedClientSteamID64 = own:getSteamID64(false)
+            return cachedClientSteamID64
         end
         local ply = player()
         if isValid(ply) and ply.getSteamID64 then
-            return ply:getSteamID64(false)
+            cachedClientSteamID64 = ply:getSteamID64(false)
+            return cachedClientSteamID64
         end
         return "0"
     end
@@ -963,11 +1026,22 @@ if CLIENT then
     end
 
     local function canWriteTemp()
-        if not file or not file.writeTemp then return false end
+        if cachedCanWriteTemp ~= nil then return cachedCanWriteTemp end
+        if not file or not file.writeTemp then
+            cachedCanWriteTemp = false
+            return false
+        end
         local ok, res = pcall(hasPermission, "file.writeTemp")
-        if ok and res == false then return false end
+        if ok and res == false then
+            cachedCanWriteTemp = false
+            return false
+        end
         local ok2, res2 = pcall(hasPermission, "file.temp")
-        if ok2 and res2 == false then return false end
+        if ok2 and res2 == false then
+            cachedCanWriteTemp = false
+            return false
+        end
+        cachedCanWriteTemp = true
         return true
     end
 
@@ -1044,13 +1118,122 @@ if CLIENT then
     local pendingImageDownloads = {}
     local downloadQueue = {}
     local isPumping = false
+    local texQueue = {
+        queue = {},
+        head = 1,
+        tail = 0,
+        active = false,
+        nextHeavyTime = 0,
+        imageCache = {}
+    }
+
+    local function enqueueTextureTask(fn, isHeavy)
+        if not fn then return end
+        texQueue.tail = texQueue.tail + 1
+        texQueue.queue[texQueue.tail] = { fn = fn, heavy = (isHeavy == true) }
+        if not texQueue.active and isValid(chip()) then
+            texQueue.active = true
+            local hookName = "MeshLoader_TextureQueue_" .. chip():entIndex()
+            hook.add("think", hookName, function()
+                if not isValid(chip()) then
+                    hook.remove("think", hookName)
+                    texQueue.active = false
+                    texQueue.queue = {}
+                    texQueue.head = 1
+                    texQueue.tail = 0
+                    return
+                end
+                local isBuilding = activeConfig and activeConfig.progressData and activeConfig.progressData.building
+                local now = timer.curtime()
+                local heavyCount = 0
+                local ran = 0
+                while texQueue.head <= texQueue.tail do
+                    local task = texQueue.queue[texQueue.head]
+                    if task and task.heavy then
+                        -- Never run heavy PNG/JPG decodes concurrently with OBJ building, and enforce cooldown + low CPU avg
+                        if isBuilding or heavyCount >= 1 or now < texQueue.nextHeavyTime or not hasCpuBudget(0.10, 0.15, 0.65) then
+                            break
+                        end
+                        heavyCount = heavyCount + 1
+                        texQueue.nextHeavyTime = now + 0.25
+                    else
+                        if not hasCpuBudget(0.18, 0.25, 0.75) then break end
+                    end
+                    texQueue.queue[texQueue.head] = nil
+                    texQueue.head = texQueue.head + 1
+                    if task and task.fn then
+                        pcall(task.fn)
+                    end
+                    ran = ran + 1
+                    if ran >= 3 then break end
+                end
+                if texQueue.head > texQueue.tail then
+                    texQueue.queue = {}
+                    texQueue.head = 1
+                    texQueue.tail = 0
+                    texQueue.active = false
+                    hook.remove("think", hookName)
+                end
+            end)
+        end
+    end
+
+    local function loadCachedImageTexture(path, onReady)
+        if not path or not material.createFromImage then
+            if onReady then onReady(nil) end
+            return
+        end
+        local entry = texQueue.imageCache[path]
+        if entry then
+            if entry.state == "ready" then
+                enqueueTextureTask(function()
+                    if isValid(chip()) and onReady then onReady(entry.tex) end
+                end, false)
+                return
+            elseif entry.state == "error" then
+                enqueueTextureTask(function()
+                    if isValid(chip()) and onReady then onReady(nil) end
+                end, false)
+                return
+            else
+                entry.callbacks[#entry.callbacks + 1] = onReady
+                return
+            end
+        end
+
+        entry = { state = "loading", tex = nil, callbacks = { onReady } }
+        texQueue.imageCache[path] = entry
+
+        enqueueTextureTask(function()
+            if not isValid(chip()) then return end
+            local tex = nil
+            local ok, dummy = pcall(material.createFromImage, path, "VertexLitGeneric")
+            if ok and dummy then
+                tex = dummy:getTexture("$basetexture")
+                if dummy.destroy then pcall(function() dummy:destroy() end) end
+            end
+            entry.tex = tex
+            entry.state = tex and "ready" or "error"
+            local cbs = entry.callbacks
+            entry.callbacks = {}
+            for _, cb in ipairs(cbs) do
+                if cb then
+                    enqueueTextureTask(function()
+                        if isValid(chip()) then cb(tex) end
+                    end, false)
+                end
+            end
+        end, true)
+    end
 
     local function pumpDownloadQueue()
         if isPumping then return end
         isPumping = true
         local maxRequests = http.getMaximumRequests()
-        while #downloadQueue > 0 and http.getActiveRequests() < maxRequests do
+        local launched = 0
+        while #downloadQueue > 0 and launched < maxRequests and http.getActiveRequests() < maxRequests do
             local job = table.remove(downloadQueue, 1)
+            launched = launched + 1
             job()
         end
         isPumping = false
@@ -1076,18 +1259,13 @@ if CLIENT then
         end
 
         if safeExistsTemp(fileName) then
-            timer.simple(0.1, function()
+            enqueueTextureTask(function()
                 markDownloadCompleted(url)
                 markTextureLoaded(url)
                 if isValid(chip()) and callback then
                     callback(tempPath)
                 end
-            end)
-            timer.simple(1.5, function()
-                if isValid(chip()) and callback then
-                    callback(tempPath)
-                end
-            end)
+            end, false)
             return
         end
 
@@ -1112,20 +1290,32 @@ if CLIENT then
                         timer.simple(0.3, function()
                             if isValid(chip()) then
                                 for _, cb in ipairs(cbs) do
-                                    if cb then cb(tempPath) end
+                                    if cb then
+                                        enqueueTextureTask(function()
+                                            if isValid(chip()) then cb(tempPath) end
+                                        end, false)
+                                    end
                                 end
                             end
                         end)
                         timer.simple(1.5, function()
                             if isValid(chip()) then
                                 for _, cb in ipairs(cbs) do
-                                    if cb then cb(tempPath) end
+                                    if cb then
+                                        enqueueTextureTask(function()
+                                            if isValid(chip()) then cb(tempPath) end
+                                        end, false)
+                                    end
                                 end
                             end
                         end)
                     else
                         for _, cb in ipairs(cbs) do
-                            if cb then cb(nil) end
+                            if cb then
+                                enqueueTextureTask(function()
+                                    if isValid(chip()) then cb(nil) end
+                                end, false)
+                            end
                         end
                     end
                     pumpDownloadQueue()
@@ -1136,7 +1326,11 @@ if CLIENT then
                     markDownloadCompleted(url)
                     markTextureLoaded(url)
                     for _, cb in ipairs(cbs) do
-                        if cb then cb(nil) end
+                        if cb then
+                            enqueueTextureTask(function()
+                                if isValid(chip()) then cb(nil) end
+                            end, false)
+                        end
                     end
                     pumpDownloadQueue()
                 end
@@ -1177,13 +1371,13 @@ if CLIENT then
         end
 
         if safeExistsTemp(fileName) then
-            timer.simple(0.05, function()
+            enqueueTextureTask(function()
                 markDownloadCompleted(url)
                 markTextureLoaded(url)
                 if isValid(chip()) and callback then
                     callback(tempPath)
                 end
-            end)
+            end, false)
             return
         end
 
@@ -1208,13 +1402,21 @@ if CLIENT then
                         timer.simple(0.1, function()
                             if isValid(chip()) then
                                 for _, cb in ipairs(cbs) do
-                                    if cb then cb(tempPath) end
+                                    if cb then
+                                        enqueueTextureTask(function()
+                                            if isValid(chip()) then cb(tempPath) end
+                                        end, false)
+                                    end
                                 end
                             end
                         end)
                     else
                         for _, cb in ipairs(cbs) do
-                            if cb then cb(nil) end
+                            if cb then
+                                enqueueTextureTask(function()
+                                    if isValid(chip()) then cb(nil) end
+                                end, false)
+                            end
                         end
                     end
                     pumpDownloadQueue()
@@ -1225,7 +1427,11 @@ if CLIENT then
                     markDownloadCompleted(url)
                     markTextureLoaded(url)
                     for _, cb in ipairs(cbs) do
-                        if cb then cb(nil) end
+                        if cb then
+                            enqueueTextureTask(function()
+                                if isValid(chip()) then cb(nil) end
+                            end, false)
+                        end
                     end
                     pumpDownloadQueue()
                 end
@@ -1291,8 +1497,11 @@ if CLIENT then
                     markTextureLoaded(url)
                     if not (w and h) then
                         entry.state = "error"
-                        for _, cb in ipairs(entry.callbacks) do cb(nil) end
+                        local cbs = entry.callbacks
                         entry.callbacks = {}
+                        for _, cb in ipairs(cbs) do
+                            if cb then enqueueTextureTask(function() cb(nil) end, false) end
+                        end
                         return
                     end
                     local sx, sy = 1024 / w, 1024 / h
@@ -1302,10 +1511,15 @@ if CLIENT then
                             local tex = targetMat:getTexture(paramName)
                             entry.texture = tex
                             entry.state = "ready"
-                            for _, cb in ipairs(entry.callbacks) do
-                                if cb then cb(tex) end
-                            end
+                            local cbs = entry.callbacks
                             entry.callbacks = {}
+                            for _, cb in ipairs(cbs) do
+                                if cb then
+                                    enqueueTextureTask(function()
+                                        if isValid(chip()) then cb(tex) end
+                                    end, false)
+                                end
+                            end
                         end
                     end)
                 end)
@@ -1318,8 +1532,11 @@ if CLIENT then
                         if not (w and h) then
                             entry.state = "error"
                             if dummyMat and dummyMat.destroy then pcall(function() dummyMat:destroy() end) end
-                            for _, cb in ipairs(entry.callbacks) do cb(nil) end
+                            local cbs = entry.callbacks
                             entry.callbacks = {}
+                            for _, cb in ipairs(cbs) do
+                                if cb then enqueueTextureTask(function() cb(nil) end, false) end
+                            end
                             return
                         end
                         local sx, sy = 1024 / w, 1024 / h
@@ -1330,10 +1547,15 @@ if CLIENT then
                                 entry.texture = tex
                                 entry.state = "ready"
                                 if dummyMat.destroy then pcall(function() dummyMat:destroy() end) end
-                                for _, cb in ipairs(entry.callbacks) do
-                                    if cb then cb(tex) end
-                                end
+                                local cbs = entry.callbacks
                                 entry.callbacks = {}
+                                for _, cb in ipairs(cbs) do
+                                    if cb then
+                                        enqueueTextureTask(function()
+                                            if isValid(chip()) then cb(tex) end
+                                        end, false)
+                                    end
+                                end
                             elseif dummyMat and dummyMat.destroy then
                                 pcall(function() dummyMat:destroy() end)
                             end
@@ -1341,14 +1563,20 @@ if CLIENT then
                     end)
                 else
                     entry.state = "error"
-                    for _, cb in ipairs(entry.callbacks) do cb(nil) end
+                    local cbs = entry.callbacks
                     entry.callbacks = {}
+                    for _, cb in ipairs(cbs) do
+                        if cb then enqueueTextureTask(function() cb(nil) end, false) end
+                    end
                 end
             end
         else
             entry.state = "error"
-            for _, cb in ipairs(entry.callbacks) do cb(nil) end
+            local cbs = entry.callbacks
             entry.callbacks = {}
+            for _, cb in ipairs(cbs) do
+                if cb then enqueueTextureTask(function() cb(nil) end, false) end
+            end
         end
     end
 
@@ -1448,6 +1676,8 @@ if CLIENT then
     end
 
     local refreshFixAnglesRefs
+    local parentedHolograms = {}
+    local ensureWheelBlurMonitor
     
     local function registerFixAnglesHolo(holo)
         local cfg = holo.MeshConfig
@@ -1609,7 +1839,9 @@ if CLIENT then
     
     -- Render hook (framerate): Compute and apply for frame-perfect visual smoothness
     hook.add("PreDrawOpaqueRenderables", "MeshLoader_AngleFix", function()
-        for i = 1, #fixAnglesHolos do
+        local count = #fixAnglesHolos
+        if count == 0 then return end
+        for i = count, 1, -1 do
             local e = fixAnglesHolos[i]
             if not isValid(e.holo) then
                 table.remove(fixAnglesHolos, i)
@@ -1917,7 +2149,7 @@ if CLIENT then
     
     local function triggerHoloSwapsForConfig(v)
         for _, holo in ipairs(spawnedHolograms) do
-            if isValid(holo) and holo.MeshConfig == v then
+            if isValid(holo) and holo.MeshConfig == v and holo.ActiveSwaps and next(holo.ActiveSwaps) then
                 applyHoloSwaps(holo)
             end
         end
@@ -2019,11 +2251,64 @@ if CLIENT then
 
         local statsTag = " [" .. totalToSpawn .. "M / " .. texStr .. " / " .. matStr .. "]"
 
+        local parentReconcileStarted = false
+        local function ensureParentReconcileTimer()
+            if parentReconcileStarted then return end
+            if #parentedHolograms == 0 and #fixAnglesHolos == 0 then return end
+            parentReconcileStarted = true
+            timer.create("meshLocalParentReconcile", 1.5, 0, function()
+                if not isValid(chip()) then
+                    timer.remove("meshLocalParentReconcile")
+                    parentReconcileStarted = false
+                    return
+                end
+                if not hasCpuBudget(0.30, 0.45, 0.80) then return end
+                
+                -- Refresh refs for any active FixAngles holograms
+                if #fixAnglesHolos > 0 then
+                    refreshFixAnglesRefs()
+                end
+                
+                -- Reconcile only normal holograms that have a custom parent name
+                for i = #parentedHolograms, 1, -1 do
+                    local pHolo = parentedHolograms[i]
+                    if not isValid(pHolo) then
+                        table.remove(parentedHolograms, i)
+                    elseif pHolo.MeshTargetParentName then
+                        local expectedParent = resolveParent(pHolo.MeshTargetParentName)
+                        if expectedParent and isValid(expectedParent) then
+                            if pHolo:getParent() ~= expectedParent then
+                                updateHoloTransforms(pHolo)
+                            end
+                        end
+                    end
+                end
+                if #parentedHolograms == 0 and #fixAnglesHolos == 0 then
+                    timer.remove("meshLocalParentReconcile")
+                    parentReconcileStarted = false
+                end
+            end)
+        end
+
+        local function finishSpawning(suffix)
+            progressData.spawning = false
+            setName(namePrefix .. statsTag .. (suffix or " - Complete"))
+            net.start("requestBase")
+            net.send()
+            ensureParentReconcileTimer()
+        end
+
         local function spawnNextMesh()
+            if not isValid(chip()) then return end
             if #spawnQueue == 0 then
                 if debugPrints then print(G, "All meshes spawned successfully!") end
-                progressData.spawning = false
-                setName(namePrefix .. statsTag .. " - Complete")
+                finishSpawning(" - Complete")
+                return
+            end
+
+            -- Defer spawn if CPU quota is tight (prevents timer.lua CPU usage exceeded on multi-chip cars)
+            if not hasCpuBudget(0.30, 0.45, 0.80) then
+                timer.simple(math.max(meshSpawnDelay, 0.1), spawnNextMesh)
                 return
             end
 
@@ -2051,16 +2336,56 @@ if CLIENT then
                 assignedParentName = nil
             end
 
-            local holo = hologram.create(base:getPos(), base:getAngles(), "models/Combine_Helicopter/helicopter_bomb01.mdl")
+            local canCreateHolo = (not hologram.canSpawn) or hologram.canSpawn()
+            if not canCreateHolo then
+                -- Only free the temporary progress hologram if we ACTUALLY hit the total hologram cap (not burst rate)
+                local atCap = (hologram.hologramsLeft and hologram.hologramsLeft() <= 0) or false
+                if atCap and isValid(chip().ProgressHolo) then
+                    chip().ProgressHolo:remove()
+                    chip().ProgressHolo = nil
+                    canCreateHolo = (not hologram.canSpawn) or hologram.canSpawn()
+                end
+            end
+
+            local okHolo, holo = false, nil
+            if canCreateHolo then
+                okHolo, holo = pcall(hologram.create, base:getPos(), base:getAngles(), "models/Combine_Helicopter/helicopter_bomb01.mdl")
+            end
+            if not okHolo or not isValid(holo) then
+                item._holoRetries = (item._holoRetries or 0) + 1
+                if item._holoRetries <= 5 then
+                    -- Re-queue briefly in case other chips' temporary progress holograms are about to despawn
+                    table.insert(spawnQueue, 1, item)
+                    spawned = spawned - 1
+                    timer.simple(0.5, spawnNextMesh)
+                    return
+                end
+                if debugPrints then
+                    print(R, "[MeshLoader] Skipped mesh ", item.meshIndex, " (submesh ", item.submeshIndex, "): hologram limit reached.")
+                end
+                if #spawnQueue > 0 then
+                    timer.simple(math.max(meshSpawnDelay, 0.02), spawnNextMesh)
+                else
+                    finishSpawning(" - Complete (Holo Limit)")
+                end
+                return
+            end
             holo.MeshTargetParentName = assignedParentName
             holo.MeshConfig = v
             table.insert(spawnedHolograms, holo)
+            if assignedParentName and not v.FixAngles then
+                table.insert(parentedHolograms, holo)
+                ensureParentReconcileTimer()
+            end
             
             -- Apply proper transforms and parenting via central function
             updateHoloTransforms(holo)
             
             -- Register into optimized render-frequency list if needed
             registerFixAnglesHolo(holo)
+            if v.FixAngles then
+                ensureParentReconcileTimer()
+            end
             
             holo:setFilterMag(v.LowPolyTexture)
             holo:setFilterMin(v.LowPolyTexture)
@@ -2083,11 +2408,13 @@ if CLIENT then
                     threshold = v.WheelBlurRPM or 300,
                     isBlurred = false
                 })
+                if ensureWheelBlurMonitor then ensureWheelBlurMonitor() end
             end
             
             -- Immediately apply any active swaps that were networked while we were downloading/building
             if v.TextureSwaps then
                 holo.ActiveSwaps = {}
+                local hasActiveSwap = false
                 for swapName, swapData in pairs(v.TextureSwaps) do
                     local inputKey = (type(swapData) == "table" and swapData.input) or swapName
                     local val = activeWireSwaps[inputKey] or 0
@@ -2099,46 +2426,22 @@ if CLIENT then
                     end
                     if isActive then
                         holo.ActiveSwaps[swapName] = true
+                        hasActiveSwap = true
                     end
                 end
-                applyHoloSwaps(holo)
+                if hasActiveSwap then
+                    applyHoloSwaps(holo)
+                end
             end
 
             if #spawnQueue > 0 then
-                timer.simple(meshSpawnDelay, spawnNextMesh)
+                timer.simple(math.max(meshSpawnDelay, 0.02), spawnNextMesh)
             else
                 if debugPrints then print(G, "All meshes spawned successfully!") end
-                progressData.spawning = false
-                setName(namePrefix .. statsTag .. " - Complete")
-                
-                -- Replay the latest state once after spawning. monitorBase pushes later Wire changes.
-                net.start("requestBase")
-                net.send()
-
-                -- Continuous local parent checker to handle PVS / dormancy / late join issues
-                -- Runs indefinitely with zero network overhead
-                timer.create("meshLocalParentReconcile", 2, 0, function()
-                    if not isValid(chip()) then timer.remove("meshLocalParentReconcile") return end
-                    
-                    -- Refresh refs for any active FixAngles holograms
-                    refreshFixAnglesRefs()
-                    
-                    -- Reconcile normal holograms whose parents don't match the expected parent
-                    for _, holo in ipairs(spawnedHolograms) do
-                        if isValid(holo) and holo.MeshTargetParentName and not (holo.MeshConfig and holo.MeshConfig.FixAngles) then
-                            local expectedParent = resolveParent(holo.MeshTargetParentName)
-                            if expectedParent and isValid(expectedParent) then
-                                local currentParent = holo:getParent()
-                                if currentParent ~= expectedParent then
-                                    updateHoloTransforms(holo)
-                                end
-                            end
-                        end
-                    end
-                end)
+                finishSpawning(" - Complete")
             end
         end
-        spawnNextMesh()
+        timer.simple(math.max(meshSpawnDelay, 0.05), spawnNextMesh)
     end
 
     local function buildMeshes(meshName, debugPrints, meshSpawnDelay, showMeshSpawnProgress, meshes, offsetPos, offsetAngle, globalScale, progressData, W, R, G)
@@ -2169,6 +2472,7 @@ if CLIENT then
         buildThread = coroutine.wrap(function()
             local builtCount = 0
             local materialCache = {}
+            local builtObjCache = {}
             local textureCountCache = {}
             local uniqueMaterials = 0
 
@@ -2208,6 +2512,7 @@ if CLIENT then
             end
             progressData.totalDownloads = totalDownloads
             progressData.completedDownloads = 0
+            coroutine.yield(false)
             
             -- Generate a fingerprint key from all material-defining properties
             local function materialFingerprint(v)
@@ -2217,6 +2522,7 @@ if CLIENT then
                     v.EnvMapLink or "",
                     v.PhongExponentTexture or "",
                     v.CubeMapTexture or "",
+                    v.DefaultCubeMap or "",
                     v.WheelBlurTexture or "",
                     tostring(v.WheelBlurRPM or 0),
                     tostring(v.TextureScale or 1),
@@ -2439,14 +2745,13 @@ if CLIENT then
                             if shouldDownloadMeshImage(v) and isImage and canWriteTemp() then
                                 queueImageDownload(v.EnvMapLink, function(path)
                                     if path and material.createFromImage then
-                                        local ok, dummy = pcall(material.createFromImage, path, "VertexLitGeneric")
-                                        if ok and dummy then
-                                            local tex = dummy:getTexture("$basetexture")
-                                            if tex then safeSetTexture(mat, "$envmapmask", tex) end
-                                            if dummy.destroy then pcall(function() dummy:destroy() end) end
-                                        else
-                                            applyUrlTexture(mat, "$envmapmask", v.EnvMapLink)
-                                        end
+                                        loadCachedImageTexture(path, function(tex)
+                                            if tex then
+                                                safeSetTexture(mat, "$envmapmask", tex)
+                                            else
+                                                applyUrlTexture(mat, "$envmapmask", v.EnvMapLink)
+                                            end
+                                        end)
                                     else
                                         applyUrlTexture(mat, "$envmapmask", v.EnvMapLink)
                                     end
@@ -2473,14 +2778,13 @@ if CLIENT then
                             if shouldDownloadMeshImage(v) and isImage and canWriteTemp() then
                                 queueImageDownload(v.PhongExponentTexture, function(path)
                                     if path and material.createFromImage then
-                                        local ok, dummy = pcall(material.createFromImage, path, "VertexLitGeneric")
-                                        if ok and dummy then
-                                            local tex = dummy:getTexture("$basetexture")
-                                            if tex then safeSetTexture(mat, "$phongexponenttexture", tex) end
-                                            if dummy.destroy then pcall(function() dummy:destroy() end) end
-                                        else
-                                            applyUrlTexture(mat, "$phongexponenttexture", v.PhongExponentTexture)
-                                        end
+                                        loadCachedImageTexture(path, function(tex)
+                                            if tex then
+                                                safeSetTexture(mat, "$phongexponenttexture", tex)
+                                            else
+                                                applyUrlTexture(mat, "$phongexponenttexture", v.PhongExponentTexture)
+                                            end
+                                        end)
                                     else
                                         applyUrlTexture(mat, "$phongexponenttexture", v.PhongExponentTexture)
                                     end
@@ -2507,14 +2811,13 @@ if CLIENT then
                             if shouldDownloadMeshImage(v) and isImage and canWriteTemp() then
                                 queueImageDownload(v.BumpMapLink, function(path)
                                     if path and material.createFromImage then
-                                        local ok, dummy = pcall(material.createFromImage, path, "VertexLitGeneric")
-                                        if ok and dummy then
-                                            local tex = dummy:getTexture("$basetexture")
-                                            if tex then safeSetTexture(mat, "$bumpmap", tex) end
-                                            if dummy.destroy then pcall(function() dummy:destroy() end) end
-                                        else
-                                            applyUrlTexture(mat, "$bumpmap", v.BumpMapLink)
-                                        end
+                                        loadCachedImageTexture(path, function(tex)
+                                            if tex then
+                                                safeSetTexture(mat, "$bumpmap", tex)
+                                            else
+                                                applyUrlTexture(mat, "$bumpmap", v.BumpMapLink)
+                                            end
+                                        end)
                                     else
                                         applyUrlTexture(mat, "$bumpmap", v.BumpMapLink)
                                     end
@@ -2547,14 +2850,13 @@ if CLIENT then
                                 if shouldDownloadMeshImage(v) and isImage and canWriteTemp() then
                                     queueImageDownload(v.DetailLink, function(path)
                                         if path and material.createFromImage then
-                                            local ok, dummy = pcall(material.createFromImage, path, "VertexLitGeneric")
-                                            if ok and dummy then
-                                                local tex = dummy:getTexture("$basetexture")
-                                                if tex then safeSetTexture(mat, "$detail", tex) end
-                                                if dummy.destroy then pcall(function() dummy:destroy() end) end
-                                            else
-                                                applyUrlTexture(mat, "$detail", v.DetailLink)
-                                            end
+                                            loadCachedImageTexture(path, function(tex)
+                                                if tex then
+                                                    safeSetTexture(mat, "$detail", tex)
+                                                else
+                                                    applyUrlTexture(mat, "$detail", v.DetailLink)
+                                                end
+                                            end)
                                         else
                                             applyUrlTexture(mat, "$detail", v.DetailLink)
                                         end
@@ -2601,29 +2903,26 @@ if CLIENT then
                             if shouldDownloadMeshImage(v) and isImage and canWriteTemp() then
                                 queueImageDownload(v.texture, function(path)
                                     if path and material.createFromImage then
-                                        local ok, dummy = pcall(material.createFromImage, path, "VertexLitGeneric")
-                                        if ok and dummy then
-                                            local tex = dummy:getTexture("$basetexture")
+                                        loadCachedImageTexture(path, function(tex)
                                             if tex then
                                                 safeSetTexture(mat, "$basetexture", tex)
                                                 v.OriginalTexture = tex
                                                 if materialCache[fingerprint] then
                                                     materialCache[fingerprint].originalTexture = tex
                                                 end
-                                            end
-                                            if dummy.destroy then pcall(function() dummy:destroy() end) end
-                                            triggerHoloSwapsForConfig(v)
-                                        else
-                                            applyUrlTexture(mat, "$basetexture", v.texture, function(tex)
-                                                if tex then
-                                                    v.OriginalTexture = tex
-                                                    if materialCache[fingerprint] then
-                                                        materialCache[fingerprint].originalTexture = tex
+                                                triggerHoloSwapsForConfig(v)
+                                            else
+                                                applyUrlTexture(mat, "$basetexture", v.texture, function(urlTex)
+                                                    if urlTex then
+                                                        v.OriginalTexture = urlTex
+                                                        if materialCache[fingerprint] then
+                                                            materialCache[fingerprint].originalTexture = urlTex
+                                                        end
+                                                        triggerHoloSwapsForConfig(v)
                                                     end
-                                                    triggerHoloSwapsForConfig(v)
-                                                end
-                                            end)
-                                        end
+                                                end)
+                                            end
+                                        end)
                                     else
                                         applyUrlTexture(mat, "$basetexture", v.texture, function(tex)
                                             if tex then
@@ -2679,20 +2978,19 @@ if CLIENT then
                                         if shouldDownloadMeshImage(v) and isImage and canWriteTemp() then
                                             queueImageDownload(url, function(path)
                                                 if path and material.createFromImage then
-                                                    local ok, dummy = pcall(material.createFromImage, path, "VertexLitGeneric")
-                                                    if ok and dummy then
-                                                        local tex = dummy:getTexture("$basetexture")
-                                                        if tex then v.preloadedSwaps[inputName] = tex end
-                                                        if dummy.destroy then pcall(function() dummy:destroy() end) end
-                                                        triggerHoloSwapsForConfig(v)
-                                                    else
-                                                        applyUrlTexture(nil, "$basetexture", url, function(tex)
-                                                            if tex then
-                                                                v.preloadedSwaps[inputName] = tex
-                                                                triggerHoloSwapsForConfig(v)
-                                                            end
-                                                        end)
-                                                    end
+                                                    loadCachedImageTexture(path, function(tex)
+                                                        if tex then
+                                                            v.preloadedSwaps[inputName] = tex
+                                                            triggerHoloSwapsForConfig(v)
+                                                        else
+                                                            applyUrlTexture(nil, "$basetexture", url, function(urlTex)
+                                                                if urlTex then
+                                                                    v.preloadedSwaps[inputName] = urlTex
+                                                                    triggerHoloSwapsForConfig(v)
+                                                                end
+                                                            end)
+                                                        end
+                                                    end)
                                                 else
                                                     applyUrlTexture(nil, "$basetexture", url, function(tex)
                                                         if tex then
@@ -2730,16 +3028,15 @@ if CLIENT then
                                 if shouldDownloadMeshImage(v) and isImage and canWriteTemp() then
                                     queueImageDownload(v.WheelBlurTexture, function(path)
                                         if path and material.createFromImage then
-                                            local ok, dummy = pcall(material.createFromImage, path, "VertexLitGeneric")
-                                            if ok and dummy then
-                                                local tex = dummy:getTexture("$basetexture")
-                                                if tex then v.preloadedWheelBlur = tex end
-                                                if dummy.destroy then pcall(function() dummy:destroy() end) end
-                                            else
-                                                applyUrlTexture(nil, "$basetexture", v.WheelBlurTexture, function(tex)
-                                                    if tex then v.preloadedWheelBlur = tex end
-                                                end)
-                                            end
+                                            loadCachedImageTexture(path, function(tex)
+                                                if tex then
+                                                    v.preloadedWheelBlur = tex
+                                                else
+                                                    applyUrlTexture(nil, "$basetexture", v.WheelBlurTexture, function(urlTex)
+                                                        if urlTex then v.preloadedWheelBlur = urlTex end
+                                                    end)
+                                                end
+                                            end)
                                         else
                                             applyUrlTexture(nil, "$basetexture", v.WheelBlurTexture, function(tex)
                                                 if tex then v.preloadedWheelBlur = tex end
@@ -2802,36 +3099,46 @@ if CLIENT then
                 end
 
                 if v.meshData and #v.meshData > 0 then
-                    local success = false
-                    local trianglesBefore = mesh.trianglesLeft()
-                    
-                    -- Fast geometric bounding box & center extraction (plain string search to bypass Starfall regex char limit)
-                    local minX, maxX = math.huge, -math.huge
-                    local minY, maxY = math.huge, -math.huge
-                    local minZ, maxZ = math.huge, -math.huge
-                    local vFound = false
-                    local dataLen = #v.meshData
-                    local pos = 1
-                    while pos <= dataLen do
-                        local nextNL = string.find(v.meshData, "\n", pos, true)
-                        local lineEnd = nextNL and (nextNL - 1) or dataLen
-                        if nextNL and lineEnd >= pos and v.meshData:byte(lineEnd) == 13 then
-                            lineEnd = lineEnd - 1
+                    local cachedObj = v.mdl and builtObjCache[v.mdl]
+                    if cachedObj and cachedObj.raw == v.meshData then
+                        v.meshBounds = cachedObj.bounds
+                        v.holoMeshes = cachedObj.holoMeshes
+                        v.finalMesh = cachedObj.finalMesh
+                        builtCount = builtCount + 1
+                        if debugPrints then print(W, "Reused built geometry for mesh " .. k) end
+                    else
+                        local success = false
+                        local trianglesBefore = mesh.trianglesLeft()
+                        local rawData = v.meshData
+                        local dataLen = #rawData
+
+                        -- Fast, zero-allocation, zero-regex, yield-aware vertex bounding box scan
+                        local minX, maxX = math.huge, -math.huge
+                        local minY, maxY = math.huge, -math.huge
+                        local minZ, maxZ = math.huge, -math.huge
+                        local vFound = false
+                        local scannedVerts = 0
+
+                        local function parseNextFloat(str, p, limit)
+                            while p <= limit and str:byte(p) <= 32 do p = p + 1 end
+                            if p > limit then return nil, p end
+                            local s = p
+                            while p <= limit and str:byte(p) > 32 do p = p + 1 end
+                            return tonumber(str:sub(s, p - 1)), p
                         end
-                        
-                        if lineEnd >= pos + 1 and v.meshData:byte(pos) == 118 and v.meshData:byte(pos + 1) == 32 then
-                            local line = v.meshData:sub(pos + 2, lineEnd)
-                            local parts = string.split(line, " ")
-                            local x, y, z = nil, nil, nil
-                            for i = 1, #parts do
-                                local p = parts[i]
-                                if p ~= "" then
-                                    local n = tonumber(p)
-                                    if n then
-                                        if not x then x = n
-                                        elseif not y then y = n
-                                        elseif not z then z = n; break end
-                                    end
+
+                        local function scanVertexLine(vStart)
+                            local nl = string.find(rawData, "\n", vStart, true)
+                            local lineEnd = nl and (nl - 1) or dataLen
+                            if lineEnd >= vStart and rawData:byte(lineEnd) == 13 then
+                                lineEnd = lineEnd - 1
+                            end
+                            local x, p1 = parseNextFloat(rawData, vStart, lineEnd)
+                            local y, p2, z
+                            if x then
+                                y, p2 = parseNextFloat(rawData, p1, lineEnd)
+                                if y then
+                                    z = parseNextFloat(rawData, p2, lineEnd)
                                 end
                             end
                             if x and y and z then
@@ -2843,34 +3150,61 @@ if CLIENT then
                                 if z > maxZ then maxZ = z end
                                 vFound = true
                             end
-                        end
-                        
-                        if not nextNL then break end
-                        pos = nextNL + 1
-                    end
-                    if vFound then
-                        v.meshBounds = {
-                            min = Vector(minX, minY, minZ),
-                            max = Vector(maxX, maxY, maxZ),
-                            center = Vector((minX + maxX) * 0.5, (minY + maxY) * 0.5, (minZ + maxZ) * 0.5)
-                        }
-                    end
-                    
-                    local ok, meshTable = pcall(mesh.createFromObj, v.meshData, true)
-                    if ok and type(meshTable) == "table" then
-                        v.holoMeshes = {}
-                        for name, holomesh in pairs(meshTable) do
-                            table.insert(v.holoMeshes, holomesh)
-                            v.finalMesh = holomesh
-                            success = true
+                            return nl
                         end
 
-                        if success then
-                            builtCount = builtCount + 1
-                            if debugPrints then print(W, "Built mesh " .. k, W, ": ", G, trianglesBefore - mesh.trianglesLeft(), W, " tris") end
+                        local scanPos = 1
+                        if dataLen >= 2 and rawData:byte(1) == 118 and rawData:byte(2) == 32 then
+                            local nl = scanVertexLine(3)
+                            scanPos = nl or (dataLen + 1)
                         end
-                    else
-                        if debugPrints then print(true, W, "Failed to parse OBJ for mesh ", G, k) end
+                        while scanPos <= dataLen do
+                            local found = string.find(rawData, "\nv ", scanPos, true)
+                            if not found then break end
+                            local nl = scanVertexLine(found + 3)
+                            scannedVerts = scannedVerts + 1
+                            if scannedVerts % 128 == 0 and not hasCpuBudget(0.10, 0.15, 0.65) then
+                                coroutine.yield(false)
+                            end
+                            if not nl then break end
+                            scanPos = nl
+                        end
+
+                        if vFound then
+                            v.meshBounds = {
+                                min = Vector(minX, minY, minZ),
+                                max = Vector(maxX, maxY, maxZ),
+                                center = Vector((minX + maxX) * 0.5, (minY + maxY) * 0.5, (minZ + maxZ) * 0.5)
+                            }
+                        end
+
+                        -- Always start mesh.createFromObj on a fresh low-CPU tick so it never stacks with material/bounds work
+                        coroutine.yield(false)
+
+                        local ok, meshTable = pcall(mesh.createFromObj, rawData, true)
+                        if ok and type(meshTable) == "table" then
+                            v.holoMeshes = {}
+                            for name, holomesh in pairs(meshTable) do
+                                table.insert(v.holoMeshes, holomesh)
+                                v.finalMesh = holomesh
+                                success = true
+                            end
+
+                            if success then
+                                builtCount = builtCount + 1
+                                if v.mdl then
+                                    builtObjCache[v.mdl] = {
+                                        raw = rawData,
+                                        bounds = v.meshBounds,
+                                        holoMeshes = v.holoMeshes,
+                                        finalMesh = v.finalMesh
+                                    }
+                                end
+                                if debugPrints then print(W, "Built mesh " .. k, W, ": ", G, trianglesBefore - mesh.trianglesLeft(), W, " tris") end
+                            end
+                        else
+                            if debugPrints then print(true, W, "Failed to parse OBJ for mesh ", G, k) end
+                        end
                     end
                 else
                     if debugPrints then print(true, W, "No mesh data available for mesh ", G, k) end
@@ -2940,13 +3274,29 @@ if CLIENT then
         end)
 
         hook.add("think", "build", function()
-            while chip():getQuotaAverage() < chip():getQuotaMax() / 4 do
-                local ok, texCounts, matCounts = buildThread()
-                if ok == true then
+            if not buildThread then
+                hook.remove("think", "build")
+                return
+            end
+            local steps = 0
+            while steps < 4 and hasCpuBudget(0.12, 0.15, 0.65) do
+                steps = steps + 1
+                local callOk, res, texCounts, matCounts = pcall(buildThread)
+                if not callOk then
+                    print(R, "[MeshLoader] Build error: ", tostring(res))
+                    progressData.building = false
+                    buildThread = nil
+                    hook.remove("think", "build")
+                    return
+                end
+                if res == true then
+                    buildThread = nil
                     for _, meshConfig in ipairs(meshes) do
                         if meshConfig.UseEnvMapSpecularReflections then
                             globalSetCubeMap()
                             timer.create("meshCubemaps", 2, 0, function()
+                                if not isValid(chip()) then timer.remove("meshCubemaps") return end
+                                if not hasCpuBudget(0.30, 0.45, 0.80) then return end
                                 globalSetCubeMap(false)
                             end)
                             break
@@ -3043,9 +3393,12 @@ if CLIENT then
     end
 
     local function initClient(config)
-        -- Allow checking version
+        -- Allow checking version (owner-only, once per client session, delayed so it doesn't compete with mesh/texture downloads)
         local function checkVersionOnSpawn(cfg)
             if not cfg.AllowCheckVersion then return end
+            if player() ~= owner() then return end
+            if _G.MeshLoaderVersionChecked then return end
+            _G.MeshLoaderVersionChecked = true
             local githubCoreURL = "https://raw.githubusercontent.com/nokillnando/Starfall/main/mesh_loaders_new/mesh_loader_core.txt"
             local githubConfigURL = "https://raw.githubusercontent.com/nokillnando/Starfall/main/mesh_loaders_new/mesh_loader_config.txt"
             local githubUIURL = "https://raw.githubusercontent.com/nokillnando/Starfall/main/mesh_loaders_new/mesh_loader_ui.txt"
@@ -3160,7 +3513,7 @@ if CLIENT then
                     end)
                 end)
             end
-            timer.simple(1, doVersionCheck)
+            timer.simple(5, doVersionCheck)
         end
         
         activeConfig = config
@@ -3237,47 +3590,177 @@ if CLIENT then
         end
         
         -- Clear tables to prevent accumulation on re-init
+        cachedClientSteamID64 = nil
+        cachedCanWriteTemp = nil
         fixAnglesHolos = {}
+        parentedHolograms = {}
+        wheelBlurHolos = {}
         spawnedHolograms = {}
         networkedEntities = {}
         loadedTexturesSet = {}
         materialCache = {}
+        texQueue.imageCache = {}
+        texQueue.queue = {}
+        texQueue.head = 1
+        texQueue.tail = 0
+        texQueue.nextHeavyTime = 0
+        if texQueue.active and isValid(chip()) then
+            hook.remove("think", "MeshLoader_TextureQueue_" .. chip():entIndex())
+            texQueue.active = false
+        end
         cachedResolvedCubemap = nil
         pendingVtfDownloads = {}
         pendingImageDownloads = {}
         urlTextureCache = {}
+        local cubemapUrlCache = {}
+        local cubemapUrlPending = {}
         downloadQueue = {}
         isPumping = false
         totalDownloads = 0
         local lastCubemapPosition
-        local function forceUpdateAllCubemaps(force)
-            if force == false and chip():getPos() == lastCubemapPosition then return end
+        local forceUpdateAllCubemaps
+
+        local function isInvalidCubemapName(tex)
+            if not tex or tex == "" then return true end
+            local lower = string.lower(tex)
+            return lower == "error"
+                or lower == "engine/defaultcubemap"
+                or lower == "env_cubemap"
+                or string.find(lower, "defaultcubemap", 1, true) ~= nil
+        end
+
+        local function applyCubemapToMaterial(mat, entry)
+            if not mat or not mat.setTexture or not entry or not entry.tex then return end
+            local texPath = entry.tex
+            local lowerPath = string.lower(texPath)
+            local curTex = mat.getTexture and mat:getTexture("$envmap")
+            local curLower = curTex and string.lower(curTex)
+
+            if entry.allowHdr and render.getHDREnabled and render.getHDREnabled() and not string.find(lowerPath, "%.hdr$") and not string.find(lowerPath, "%.vtf$") then
+                local hdrPath = texPath .. ".hdr"
+                if curLower == lowerPath .. ".hdr" then return end
+                mat:setTexture("$envmap", hdrPath)
+                local applied = mat.getTexture and mat:getTexture("$envmap")
+                if applied and applied ~= "" and string.lower(applied) ~= "error" then
+                    return
+                end
+            end
+
+            if curLower == lowerPath then return end
+            mat:setTexture("$envmap", texPath)
+            if string.find(lowerPath, "%.hdr$") then
+                local applied = mat.getTexture and mat:getTexture("$envmap")
+                if not applied or applied == "" or string.lower(applied) == "error" then
+                    local basePath = string.gsub(texPath, "%.[hH][dD][rR]$", "")
+                    if curLower ~= string.lower(basePath) then
+                        mat:setTexture("$envmap", basePath)
+                    end
+                end
+            end
+        end
+
+        local function resolveCubemapTarget(target, cacheTbl, isFallback)
+            if not target or target == "" then return nil end
+            local cacheKey = (isFallback and "fb:" or "src:") .. target
+            if cacheTbl and cacheTbl[cacheKey] ~= nil then
+                return cacheTbl[cacheKey] or nil
+            end
+
+            local result = nil
+            local lowerTarget = string.lower(target)
+
+            -- 1. Remote .vtf cubemap URL
+            if string.sub(lowerTarget, 1, 4) == "http" then
+                if cubemapUrlCache[target] ~= nil then
+                    if cubemapUrlCache[target] then
+                        result = { tex = cubemapUrlCache[target], allowHdr = false }
+                    end
+                elseif not cubemapUrlPending[target] then
+                    cubemapUrlPending[target] = true
+                    asyncDownloadVtf(target, function(path)
+                        cubemapUrlPending[target] = nil
+                        cubemapUrlCache[target] = path or false
+                        if path and isValid(chip()) and forceUpdateAllCubemaps then
+                            forceUpdateAllCubemaps(true)
+                        end
+                    end)
+                end
+            else
+                -- 2. Try reading $envmap from a .vmt material (e.g. "models/shiny")
+                local envTex = material.getTexture(target, "$envmap")
+                if not isInvalidCubemapName(envTex) then
+                    result = { tex = envTex, allowHdr = false }
+                elseif lowerTarget ~= "models/shiny" and (envTex == nil or isFallback) then
+                    -- 3. Direct cubemap .vtf path (e.g. "editor/cubemap", "hlmv/cubemap", "environment maps/water_wasteland05")
+                    local cleanPath = target
+                    if not string.find(cleanPath, "^%.%./data/") then
+                        cleanPath = string.gsub(cleanPath, "%.[vV][tT][fF]$", "")
+                    end
+                    result = { tex = cleanPath, allowHdr = not string.find(cleanPath, "^%.%./data/") }
+                end
+            end
+
+            if cacheTbl then cacheTbl[cacheKey] = result or false end
+            return result
+        end
+
+        local function resolveMeshCubemap(meshCfg, cacheTbl)
+            local source = (meshCfg and meshCfg.CubeMapTexture) or config.CubeMapTexture or "models/shiny"
+            local fallback = (meshCfg and meshCfg.DefaultCubeMap) or config.DefaultCubeMap or "editor/cubemap"
+            local lowerSource = string.lower(source)
+
+            if lowerSource == "" or lowerSource == "auto" then
+                source = "models/shiny"
+                lowerSource = "models/shiny"
+            end
+
+            -- Explicit request to force the configured DefaultCubeMap
+            if lowerSource == "default" or lowerSource == "fallback" then
+                local fb = resolveCubemapTarget(fallback, cacheTbl, true)
+                if fb then return fb, true end
+                return { tex = "editor/cubemap", allowHdr = true }, true
+            end
+
+            local primary = resolveCubemapTarget(source, cacheTbl, false)
+            if primary then
+                return primary, true
+            end
+
+            -- Source had no valid cubemap (e.g. models/shiny returned engine/defaultcubemap): use DefaultCubeMap
+            local fb = resolveCubemapTarget(fallback, cacheTbl, true)
+            if fb then
+                return fb, true
+            end
+
+            return { tex = "editor/cubemap", allowHdr = true }, false
+        end
+
+        forceUpdateAllCubemaps = function(force)
+            local cPos = chip():getPos()
+            if force == false and lastCubemapPosition and cPos:getDistanceSqr(lastCubemapPosition) < 16384 then return end
             local sources = {}
             local visited = {}
             local resolved = true
-            local function apply(mat, texture)
+            local function apply(mat, entry)
                 if mat and mat.setTexture and not visited[mat] then
                     visited[mat] = true
-                    if mat:getTexture("$envmap") ~= texture then mat:setTexture("$envmap", texture) end
+                    applyCubemapToMaterial(mat, entry)
                 end
             end
             for _, meshConfig in ipairs(config.meshes) do
                 if meshConfig.UseEnvMapSpecularReflections then
-                    local source = meshConfig.CubeMapTexture or config.CubeMapTexture or "models/shiny"
-                    if sources[source] == nil then
-                        sources[source] = material.getTexture(source, "$envmap") or false
+                    local entry, ok = resolveMeshCubemap(meshConfig, sources)
+                    if entry then
+                        cachedResolvedCubemap = entry
+                        apply(meshConfig.mat, entry)
+                        apply(meshConfig.SharedMaterial, entry)
                     end
-                    local texture = sources[source]
-                    if texture then
-                        cachedResolvedCubemap = texture
-                        apply(meshConfig.mat, texture)
-                        apply(meshConfig.SharedMaterial, texture)
-                    else
+                    if not ok then
                         resolved = false
                     end
                 end
             end
-            lastCubemapPosition = resolved and chip():getPos() or nil
+            lastCubemapPosition = resolved and cPos or nil
         end
         globalSetCubeMap = forceUpdateAllCubemaps
         -- Initialize color commands and dynamic bodykit parts from chip configuration
@@ -3327,6 +3810,9 @@ if CLIENT then
                 PhongExp = tonumber(v.PhongExp),
                 RimLightBoost = tonumber(v.RimLightBoost),
                 RimLightExp = tonumber(v.RimLightExp),
+                EnvMapContrast = tonumber(v.EnvMapContrast),
+                EnvMapSaturation = tonumber(v.EnvMapSaturation),
+                EnvMapFresnel = tonumber(v.EnvMapFresnel),
                 offsetPos = v.offsetPos and ((type(v.offsetPos) == "Vector" and Vector(v.offsetPos.x, v.offsetPos.y, v.offsetPos.z)) or (type(v.offsetPos) == "table" and Vector(v.offsetPos[1] or 0, v.offsetPos[2] or 0, v.offsetPos[3] or 0))) or nil,
                 offsetAngle = v.offsetAngle and ((type(v.offsetAngle) == "Angle" and Angle(v.offsetAngle.p, v.offsetAngle.y, v.offsetAngle.r)) or (type(v.offsetAngle) == "table" and Angle(v.offsetAngle[1] or 0, v.offsetAngle[2] or 0, v.offsetAngle[3] or 0))) or nil,
                 scale = v.scale and ((type(v.scale) == "Vector" and Vector(v.scale.x, v.scale.y, v.scale.z)) or (type(v.scale) == "number" and Vector(v.scale, v.scale, v.scale)) or (type(v.scale) == "table" and Vector(v.scale[1] or 1, v.scale[2] or 1, v.scale[3] or 1))) or nil,
@@ -3334,17 +3820,50 @@ if CLIENT then
                 Variant = tonumber(v.Variant) or 1
             }
 
+            local function unpackTintVector(vec, defaultCol, explicitMult)
+                if not vec then return defaultCol, tonumber(explicitMult) or 1 end
+                local vx = tonumber(vec.x or vec[1] or 1) or 1
+                local vy = tonumber(vec.y or vec[2] or 1) or 1
+                local vz = tonumber(vec.z or vec[3] or 1) or 1
+                local m = tonumber(explicitMult)
+                if m and m > 0 then
+                    return Color(
+                        math.clamp(math.floor((vx / m) * 255 + 0.5), 0, 255),
+                        math.clamp(math.floor((vy / m) * 255 + 0.5), 0, 255),
+                        math.clamp(math.floor((vz / m) * 255 + 0.5), 0, 255),
+                        255
+                    ), m
+                end
+                local maxC = math.max(vx, vy, vz)
+                if maxC <= 1.0 then
+                    return Color(math.clamp(math.floor(vx * 255 + 0.5), 0, 255), math.clamp(math.floor(vy * 255 + 0.5), 0, 255), math.clamp(math.floor(vz * 255 + 0.5), 0, 255), 255), 1
+                elseif maxC <= 50.0 then
+                    return Color(math.clamp(math.floor((vx / maxC) * 255 + 0.5), 0, 255), math.clamp(math.floor((vy / maxC) * 255 + 0.5), 0, 255), math.clamp(math.floor((vz / maxC) * 255 + 0.5), 0, 255), 255), maxC
+                else
+                    return Color(math.clamp(math.floor(vx), 0, 255), math.clamp(math.floor(vy), 0, 255), math.clamp(math.floor(vz), 0, 255), 255), 1
+                end
+            end
+
             v.OriginalColor = parsedColor or Color(255, 255, 255, 255)
             v.OriginalPhong = parsedPhong or Vector(1, 1, 1)
             v.OriginalEnvMap = parsedEnvMap or Vector(0.2, 0.2, 0.2)
-            v.ActivePhongTint = parsedPhong and Color(math.clamp(math.floor(parsedPhong[1] * 255), 0, 255), math.clamp(math.floor(parsedPhong[2] * 255), 0, 255), math.clamp(math.floor(parsedPhong[3] * 255), 0, 255), 255) or Color(255, 255, 255, 255)
-            v.ActiveEnvMapTint = parsedEnvMap and Color(math.clamp(math.floor(parsedEnvMap[1] * 255), 0, 255), math.clamp(math.floor(parsedEnvMap[2] * 255), 0, 255), math.clamp(math.floor(parsedEnvMap[3] * 255), 0, 255), 255) or Color(51, 51, 51, 255)
-            v.ActivePhongMult = 1
-            v.ActiveEnvMapMult = 1
+            local initPT, initPM = unpackTintVector(parsedPhong, Color(255, 255, 255, 255), v.PhongMult)
+            local initET, initEM = unpackTintVector(parsedEnvMap, Color(51, 51, 51, 255), v.EnvMapMult)
+            v.OriginalPhongTint = Color(initPT.r, initPT.g, initPT.b, 255)
+            v.OriginalEnvMapTint = Color(initET.r, initET.g, initET.b, 255)
+            v.OriginalPhongMult = initPM
+            v.OriginalEnvMapMult = initEM
+            v.ActivePhongTint = initPT
+            v.ActiveEnvMapTint = initET
+            v.ActivePhongMult = initPM
+            v.ActiveEnvMapMult = initEM
             v.OriginalPhongBoost = v.DefaultConfig.PhongBoost or 1
             v.OriginalPhongExp = v.DefaultConfig.PhongExp or 64
             v.OriginalRimLightBoost = v.DefaultConfig.RimLightBoost or 0.25
             v.OriginalRimLightExp = v.DefaultConfig.RimLightExp or 4
+            v.OriginalEnvMapContrast = v.DefaultConfig.EnvMapContrast ~= nil and v.DefaultConfig.EnvMapContrast or 1
+            v.OriginalEnvMapSaturation = v.DefaultConfig.EnvMapSaturation ~= nil and v.DefaultConfig.EnvMapSaturation or 1
+            v.OriginalEnvMapFresnel = v.DefaultConfig.EnvMapFresnel ~= nil and v.DefaultConfig.EnvMapFresnel or 1
             v.OriginalOffsetPos = v.DefaultConfig.offsetPos
             v.OriginalOffsetAngle = v.DefaultConfig.offsetAngle
             v.OriginalScale = v.DefaultConfig.scale
@@ -3383,40 +3902,23 @@ if CLIENT then
                 registeredColorCommands[cmdLower] = v.ColorCommand
                 
                 local baseCol = v.ColorAndAlpha or v.OriginalColor or Color(255, 255, 255, 255)
-                local pt = nil
-                if parsedPhong then
-                    local px = parsedPhong.x or parsedPhong[1] or 1
-                    local py = parsedPhong.y or parsedPhong[2] or 1
-                    local pz = parsedPhong.z or parsedPhong[3] or 1
-                    if px <= 1.0 and py <= 1.0 and pz <= 1.0 then
-                        pt = Color(math.clamp(math.floor(px * 255), 0, 255), math.clamp(math.floor(py * 255), 0, 255), math.clamp(math.floor(pz * 255), 0, 255), 255)
-                    else
-                        pt = Color(math.clamp(math.floor(px), 0, 255), math.clamp(math.floor(py), 0, 255), math.clamp(math.floor(pz), 0, 255), 255)
-                    end
-                end
-                local et = nil
-                if parsedEnvMap then
-                    local ex = parsedEnvMap.x or parsedEnvMap[1] or 1
-                    local ey = parsedEnvMap.y or parsedEnvMap[2] or 1
-                    local ez = parsedEnvMap.z or parsedEnvMap[3] or 1
-                    if ex <= 1.0 and ey <= 1.0 and ez <= 1.0 then
-                        et = Color(math.clamp(math.floor(ex * 255), 0, 255), math.clamp(math.floor(ey * 255), 0, 255), math.clamp(math.floor(ez * 255), 0, 255), 255)
-                    else
-                        et = Color(math.clamp(math.floor(ex), 0, 255), math.clamp(math.floor(ey), 0, 255), math.clamp(math.floor(ez), 0, 255), 255)
-                    end
-                end
+                local pt, ptMult = unpackTintVector(parsedPhong, Color(255, 255, 255, 255), v.PhongMult)
+                local et, etMult = unpackTintVector(parsedEnvMap, Color(255, 255, 255, 255), v.EnvMapMult)
                 
                 if not defaultCommandColors[cmdLower] then
                     defaultCommandColors[cmdLower] = {
                         color = Color(baseCol.r, baseCol.g, baseCol.b, baseCol.a or 255),
-                        phongTint = pt or Color(255, 255, 255, 255),
-                        envMapTint = et or Color(255, 255, 255, 255),
-                        phongMult = 1,
-                        envMapMult = 1,
+                        phongTint = pt,
+                        envMapTint = et,
+                        phongMult = ptMult,
+                        envMapMult = etMult,
                         phongBoost = tonumber(v.PhongBoost) or 1,
                         phongExp = tonumber(v.PhongExp) or 64,
                         rimLightBoost = tonumber(v.RimLightBoost) or 0.25,
-                        rimLightExp = tonumber(v.RimLightExp) or 4
+                        rimLightExp = tonumber(v.RimLightExp) or 4,
+                        envMapContrast = v.EnvMapContrast ~= nil and tonumber(v.EnvMapContrast) or 1,
+                        envMapSaturation = v.EnvMapSaturation ~= nil and tonumber(v.EnvMapSaturation) or 1,
+                        envMapFresnel = v.EnvMapFresnel ~= nil and tonumber(v.EnvMapFresnel) or 1
                     }
                 end
                 
@@ -3433,17 +3935,23 @@ if CLIENT then
                     v.PhongExp = state.phongExp or v.PhongExp
                     v.RimLightBoost = state.rimLightBoost or v.RimLightBoost
                     v.RimLightExp = state.rimLightExp or v.RimLightExp
+                    if state.envMapContrast ~= nil then v.EnvMapContrast = state.envMapContrast end
+                    if state.envMapSaturation ~= nil then v.EnvMapSaturation = state.envMapSaturation end
+                    if state.envMapFresnel ~= nil then v.EnvMapFresnel = state.envMapFresnel end
                 else
                     currentCommandColors[cmdLower] = {
                         color = Color(baseCol.r, baseCol.g, baseCol.b, baseCol.a or 255),
-                        phongTint = pt or Color(255, 255, 255, 255),
-                        envMapTint = et or Color(255, 255, 255, 255),
-                        phongMult = 1,
-                        envMapMult = 1,
+                        phongTint = pt,
+                        envMapTint = et,
+                        phongMult = ptMult,
+                        envMapMult = etMult,
                         phongBoost = tonumber(v.PhongBoost) or 1,
                         phongExp = tonumber(v.PhongExp) or 64,
                         rimLightBoost = tonumber(v.RimLightBoost) or 0.25,
-                        rimLightExp = tonumber(v.RimLightExp) or 4
+                        rimLightExp = tonumber(v.RimLightExp) or 4,
+                        envMapContrast = v.EnvMapContrast ~= nil and tonumber(v.EnvMapContrast) or 1,
+                        envMapSaturation = v.EnvMapSaturation ~= nil and tonumber(v.EnvMapSaturation) or 1,
+                        envMapFresnel = v.EnvMapFresnel ~= nil and tonumber(v.EnvMapFresnel) or 1
                     }
                 end
             end
@@ -3482,6 +3990,9 @@ if CLIENT then
             net.writeUInt(math.clamp(math.floor(st.phongExp or 64), 1, 2048), 12)
             net.writeFloat(st.rimLightBoost or 0.25)
             net.writeUInt(math.clamp(math.floor(st.rimLightExp or 4), 1, 2048), 12)
+            net.writeFloat(st.envMapContrast ~= nil and st.envMapContrast or 1)
+            net.writeFloat(st.envMapSaturation ~= nil and st.envMapSaturation or 1)
+            net.writeFloat(st.envMapFresnel ~= nil and st.envMapFresnel or 1)
             net.send()
         end
         
@@ -3516,6 +4027,9 @@ if CLIENT then
             local phongExp = net.readUInt(12)
             local rimLightBoost = net.readFloat()
             local rimLightExp = net.readUInt(12)
+            local envMapContrast = net.readFloat()
+            local envMapSaturation = net.readFloat()
+            local envMapFresnel = net.readFloat()
             
             local newColor = Color(r, g, b, a)
             local cmdLower = cmd:lower()
@@ -3529,13 +4043,16 @@ if CLIENT then
                 phongBoost = phongBoost or prevSt.phongBoost or 1,
                 phongExp = phongExp or prevSt.phongExp or 64,
                 rimLightBoost = rimLightBoost or prevSt.rimLightBoost or 0.25,
-                rimLightExp = rimLightExp or prevSt.rimLightExp or 4
+                rimLightExp = rimLightExp or prevSt.rimLightExp or 4,
+                envMapContrast = envMapContrast ~= nil and envMapContrast or (prevSt.envMapContrast ~= nil and prevSt.envMapContrast or 1),
+                envMapSaturation = envMapSaturation ~= nil and envMapSaturation or (prevSt.envMapSaturation ~= nil and prevSt.envMapSaturation or 1),
+                envMapFresnel = envMapFresnel ~= nil and envMapFresnel or (prevSt.envMapFresnel ~= nil and prevSt.envMapFresnel or 1)
             }
             currentCommandColors[cmdLower] = finalSt
             
             for _, v in ipairs(config.meshes) do
                 if v.ColorCommand and v.ColorCommand:lower() == cmdLower then
-                    applyColorCommandUpdate(v, newColor, phongTint, envMapTint, phongMult, envMapMult, finalSt.phongBoost, finalSt.phongExp, finalSt.rimLightBoost, finalSt.rimLightExp)
+                    applyColorCommandUpdate(v, newColor, phongTint, envMapTint, phongMult, envMapMult, finalSt.phongBoost, finalSt.phongExp, finalSt.rimLightBoost, finalSt.rimLightExp, finalSt.envMapContrast, finalSt.envMapSaturation, finalSt.envMapFresnel)
                 end
             end
         end)
@@ -3554,56 +4071,176 @@ if CLIENT then
             local smallFont = getSafeFont("Roboto", 32, 400, true, "Trebuchet24")
             local scale = 0.1
 
+            local function startFallback3DProgress()
+                local hookName = "meshLoaderProgress_" .. chip():entIndex()
+                hook.add("PostDrawTranslucentRenderables", hookName, function()
+                    if not config.progressData.downloading and not config.progressData.building and not config.progressData.spawning then
+                        hook.remove("PostDrawTranslucentRenderables", hookName)
+                        return
+                    end
+
+                    local offset = config.progressDisplayPos or Vector(0, 0, config.progressDisplayHeight or 35)
+                    local entity = isValid(base) and base or chip()
+                    if not isValid(entity) then return end
+                    local m = entity:getMatrix()
+                    m:translate(offset)
+                    m:setAngles((eyePos() - m:getTranslation()):getAngle() + Angle(90, 0, 0))
+                    m:rotate(Angle(0, 90, 0))
+                    m:setScale(Vector(0.1, -0.1))
+
+                    render.pushMatrix(m)
+
+                    render.depthRange(0, 0.9)
+                    local bgCol = config.progressDisplayBgColor or Color(0, 0, 0, 200)
+                    if type(bgCol) == "Vector" then
+                        bgCol = Color(bgCol[1] or bgCol.x or 0, bgCol[2] or bgCol.y or 0, bgCol[3] or bgCol.z or 0, 200)
+                    end
+                    render.setColor(bgCol)
+                    render.drawRect(-300, -90, 600, 120)
+
+                    local stage = config.progressData.currentStage
+                    local progress = 0
+
+                    if config.progressData.downloading then
+                        progress = config.progressData.downloadProgress
+                    elseif config.progressData.building then
+                        progress = config.progressData.buildProgress
+                    elseif config.progressData.spawning then
+                        progress = config.progressData.spawnProgress
+                    end
+
+                    render.enableDepth(true)
+                    render.depthRange(0, 0.8)
+                    render.setFont(font)
+                    render.setColor(Color(255, 255, 255))
+                    render.drawSimpleText(0, -40, stage, 1, 1)
+                    render.depthRange(0, 1)
+
+                    if config.progressDisplayType == "bar" or config.progressDisplayType == "hologram" then
+                        render.setColor(Color(100, 100, 100))
+                        render.drawRect(-200, 0, 400, 25)
+
+                        local primaryCol = config.progressDisplayColor or Color(20, 150, 250)
+                        if type(primaryCol) == "Vector" then
+                            primaryCol = Color(primaryCol[1] or primaryCol.x or 0, primaryCol[2] or primaryCol.y or 0, primaryCol[3] or primaryCol.z or 0)
+                        end
+                        render.depthRange(0, 0.7)
+                        render.setColor(Color(primaryCol.r, primaryCol.g, primaryCol.b))
+                        render.drawRect(-200, 0, 400 * progress, 25)
+
+                        render.depthRange(0, 0.6)
+                        render.setFont(smallFont)
+                        render.setColor(Color(255, 255, 255))
+                        render.drawSimpleText(0, 13, math.floor(progress * 100) .. "%", 1, 1)
+                        render.depthRange(0, 1)
+                    else
+                        render.depthRange(0, 0.85)
+                        render.setFont(smallFont)
+                        render.setColor(Color(255, 255, 255))
+
+                        if config.progressData.downloading then
+                            render.drawSimpleText(0, 10, config.progressData.downloadedMeshes .. " / " .. config.progressData.totalMeshes, 1, 1)
+                        elseif config.progressData.building then
+                            render.drawSimpleText(0, 10, config.progressData.builtMeshes .. " / " .. config.progressData.totalMeshes, 1, 1)
+                        elseif config.progressData.spawning then
+                            render.drawSimpleText(0, 10, config.progressData.spawnedMeshes .. " / " .. config.progressData.totalSpawnItems, 1, 1)
+                        end
+                        render.depthRange(0, 1)
+                    end
+                    render.popMatrix()
+                end)
+            end
+
             if config.progressDisplayType == "hologram" then
-                local rtName = "MeshLoaderProgressRT_" .. chip():entIndex()
-                local rtSize = 1024
-                local rt = render.createRenderTarget(rtName)
-                local okMat, rtMat = pcall(material.create, "UnlitGeneric")
-                if not okMat or not rtMat then
-                    rtMat = material.load("models/debug/debugwhite")
-                else
+                local progressHoloRetries = 0
+                local function createProgressHoloDisplay()
+                    if not isValid(chip()) then return end
+                    if not config.progressData.downloading and not config.progressData.building and not config.progressData.spawning then
+                        return
+                    end
+
+                    local entity = isValid(base) and base or chip()
+                    local offset = config.progressDisplayPos or Vector(0, 0, config.progressDisplayHeight or 35)
+                    local holoPos = entity:localToWorld(offset)
+                    local holoAng = entity:localToWorldAngles(Angle(0, 0, 0))
+
+                    if isValid(chip().ProgressHolo) then
+                        chip().ProgressHolo:remove()
+                    end
+
+                    local okProgHolo, holo = pcall(hologram.create, holoPos, holoAng, "models/holograms/plane.mdl")
+                    if not okProgHolo or not isValid(holo) then
+                        progressHoloRetries = progressHoloRetries + 1
+                        if progressHoloRetries <= 3 then
+                            timer.simple(0.25, createProgressHoloDisplay)
+                        else
+                            if player() == owner() then
+                                print(Color(255, 200, 0), "[MeshLoader] Progress holo fallback (3D bar): ", tostring(holo))
+                            end
+                            startFallback3DProgress()
+                        end
+                        return
+                    end
+
+                    local rtName = "MeshLoaderProgressRT_" .. chip():entIndex()
+                    local rtSize = 1024
+                    local okRT, rtErr = pcall(render.createRenderTarget, rtName)
+                    local okMat, rtMat = false, nil
+                    if okRT then
+                        okMat, rtMat = pcall(material.create, "UnlitGeneric")
+                    end
+                    if not okRT or not okMat or not rtMat then
+                        holo:remove()
+                        if player() == owner() then
+                            print(Color(255, 200, 0), "[MeshLoader] Progress RT fallback (3D bar): ", tostring(not okRT and rtErr or rtMat))
+                        end
+                        startFallback3DProgress()
+                        return
+                    end
                     rtMat:setTextureRenderTarget("$basetexture", rtName)
-                    rtMat:setInt("$flags", 32768) -- MATERIAL_VAR_NO_DECAL only (matches engine chip)
+                    rtMat:setInt("$flags", bit.bor(32768, 2097152)) -- NO_DECAL | TRANSLUCENT (true alpha blend, no additive washout)
                     rtMat:setFloat("$alpha", 1)
-                end
-                if isValid(chip()) then
-                    chip().ProgressRTMat = rtMat
-                end
+                    if isValid(chip()) then
+                        chip().ProgressRTMat = rtMat
+                    end
 
-                if isValid(chip().ProgressHolo) then
-                    chip().ProgressHolo:remove()
-                end
-
-                local entity = isValid(base) and base or chip()
-                local offset = config.progressDisplayPos or Vector(0, 0, config.progressDisplayHeight or 35)
-                local holoPos = entity:localToWorld(offset)
-                local holoAng = entity:localToWorldAngles(Angle(0, 0, 0))
-
-                local holo = hologram.create(holoPos, holoAng, "models/holograms/plane.mdl")
-                if isValid(holo) then
                     chip().ProgressHolo = holo
                     holo:setParent(entity)
                     holo:suppressEngineLighting(true)
-                    
-                    if RENDERMODE and RENDERMODE.WORLDGLOW then
-                        holo:setRenderMode(2)
-                    else
-                        holo:setRenderMode(9)
-                    end
+                    holo:setRenderMode(4) -- RENDERMODE_TRANSALPHA (standard alpha transparency, never additive WORLDGLOW)
         
                     holo:setMaterial("!" .. rtMat:getName())
                     local scaleVal = config.progressDisplayScale or 5.5
                     local scaleVec = type(scaleVal) == "Vector" and scaleVal or Vector(scaleVal, scaleVal, 1)
                     holo:setScale(scaleVec)
+                    holo:setColor(Color(255, 255, 255, 254))
+
+                    local nextRTUpdate = 0
+                    local progressHoloHidden = false
+                    local rtClearCol = Color(0, 0, 0, 0)
+                    local rtWhiteCol = Color(255, 255, 255)
+                    local rtCountCol = Color(170, 190, 210)
+                    local rtBarBgCol = Color(30, 35, 48, 255)
+                    local rtSubTextCol = Color(130, 150, 175, 200)
+                    local rtSepCol = Color(40, 60, 90, 120)
+                    local rtStatusCol = Color(80, 100, 130, 180)
+                    local holoHideCol = Color(0, 0, 0, 0)
+                    local holoShowCol = Color(255, 255, 255, 254)
 
                     hook.add("renderoffscreen", "meshLoaderProgressRTUpdate_" .. chip():entIndex(), function()
                         if not isValid(holo) then return end
+                        if progressHoloHidden then return end
                         if not config.progressData.downloading and not config.progressData.building and not config.progressData.spawning then
                             return
                         end
+                        local time = timer.curtime()
+                        if time < nextRTUpdate then return end
+                        local qMax = chip():getQuotaMax()
+                        if qMax and qMax > 0 and chip():getQuotaAverage() >= qMax * 0.70 then return end
+                        nextRTUpdate = time + 0.1
 
                         render.selectRenderTarget(rtName)
-                        render.clear(Color(0, 0, 0, 0))
+                        render.clear(rtClearCol)
 
                         local progress = 0
                         local stage = config.progressData.currentStage
@@ -3646,17 +4283,22 @@ if CLIENT then
                         local w, h = 820, 580
                         local x, y = cx - w/2, cy - h/2
 
-                        local time = timer.curtime()
                         local glowIntensity = math.sin(time * 3) * 0.5 + 0.5
 
-                        -- Outer glow border
+                        -- Outer glow border (drawn only as 4 outside edge strips so blue never bleeds behind the dark glass panel)
                         local borderCol = Color(primaryCol.r, primaryCol.g, primaryCol.b, 50 + glowIntensity * 40)
                         render.setColor(borderCol)
-                        render.drawRect(x - 6, y - 6, w + 12, h + 12)
+                        render.drawRect(x - 6, y - 6, w + 12, 6)
+                        render.drawRect(x - 6, y + h, w + 12, 6)
+                        render.drawRect(x - 6, y, 6, h)
+                        render.drawRect(x + w, y, 6, h)
                         render.setColor(Color(primaryCol.r, primaryCol.g, primaryCol.b, 30 + glowIntensity * 20))
-                        render.drawRect(x - 3, y - 3, w + 6, h + 6)
+                        render.drawRect(x - 3, y - 3, w + 6, 3)
+                        render.drawRect(x - 3, y + h, w + 6, 3)
+                        render.drawRect(x - 3, y, 3, h)
+                        render.drawRect(x + w, y, 3, h)
 
-                        -- Dark glass panel
+                        -- Dark glass panel (drawn cleanly onto transparent RT with no fill behind it)
                         local bgCol = config.progressDisplayBgColor or Color(10, 14, 24, 240)
                         if type(bgCol) == "Vector" then
                             bgCol = Color(bgCol[1] or bgCol.x or 0, bgCol[2] or bgCol.y or 0, bgCol[3] or bgCol.z or 0, 240)
@@ -3683,7 +4325,7 @@ if CLIENT then
 
                         -- Stage title
                         render.setFont(font)
-                        render.setColor(Color(255, 255, 255))
+                        render.setColor(rtWhiteCol)
                         render.drawSimpleText(x + 90, y + 65, stage, 0, 1)
 
                         -- === MESH PROGRESS BAR ===
@@ -3696,12 +4338,12 @@ if CLIENT then
                         render.drawSimpleText(bx, y + 140, "Mesh", 0, 1)
 
                         -- Mesh bar counts on right
-                        render.setColor(Color(170, 190, 210))
+                        render.setColor(rtCountCol)
                         render.drawSimpleText(bx + barW + 80, y + 140, subInfo, 2, 1)
 
                         -- Mesh bar background
                         local meshBarY = y + 175
-                        render.setColor(Color(30, 35, 48, 255))
+                        render.setColor(rtBarBgCol)
                         render.drawRect(bx, meshBarY, barW, barH)
 
                         -- Mesh bar fill
@@ -3714,7 +4356,7 @@ if CLIENT then
 
                         -- Mesh percentage
                         render.setFont(smallFont)
-                        render.setColor(Color(255, 255, 255))
+                        render.setColor(rtWhiteCol)
                         render.drawSimpleText(bx + barW + 15, meshBarY + barH/2, math.floor(progress * 100) .. "%", 0, 1)
 
                         -- Current mesh name (truncated if too long)
@@ -3723,7 +4365,7 @@ if CLIENT then
                             displayMeshName = displayMeshName:sub(1, 37) .. "..."
                         end
                         render.setFont(smallFont)
-                        render.setColor(Color(130, 150, 175, 200))
+                        render.setColor(rtSubTextCol)
                         render.drawSimpleText(bx, meshBarY + barH + 18, displayMeshName, 0, 1)
 
                         -- === TEXTURE/DOWNLOAD PROGRESS BAR ===
@@ -3756,12 +4398,12 @@ if CLIENT then
                         render.drawSimpleText(bx, y + 310, labelText, 0, 1)
 
                         -- Counts
-                        render.setColor(Color(170, 190, 210))
+                        render.setColor(rtCountCol)
                         render.drawSimpleText(bx + barW + 80, y + 310, countText, 2, 1)
 
                         -- Texture bar background
                         local texBarY = y + 345
-                        render.setColor(Color(30, 35, 48, 255))
+                        render.setColor(rtBarBgCol)
                         render.drawRect(bx, texBarY, barW, barH)
 
                         -- Texture bar fill
@@ -3774,7 +4416,7 @@ if CLIENT then
 
                         -- Texture percentage
                         render.setFont(smallFont)
-                        render.setColor(Color(255, 255, 255))
+                        render.setColor(rtWhiteCol)
                         render.drawSimpleText(bx + barW + 15, texBarY + barH/2, math.floor(barProgress * 100) .. "%", 0, 1)
 
                         -- Current texture name (truncated)
@@ -3789,22 +4431,23 @@ if CLIENT then
                         end
                         
                         render.setFont(smallFont)
-                        render.setColor(Color(130, 150, 175, 200))
+                        render.setColor(rtSubTextCol)
                         render.drawSimpleText(bx, texBarY + barH + 18, displayTexName, 0, 1)
 
                         -- Bottom separator line
-                        render.setColor(Color(40, 60, 90, 120))
+                        render.setColor(rtSepCol)
                         render.drawRect(x + 30, y + h - 55, w - 60, 1)
 
                         -- Bottom status text
                         render.setFont(smallFont)
-                        render.setColor(Color(80, 100, 130, 180))
+                        render.setColor(rtStatusCol)
                         local statusText = config.progressData.downloading and "Downloading from remote..." or (config.progressData.building and "Building geometry & materials..." or "Spawning holograms...")
                         render.drawSimpleText(cx, y + h - 30, statusText, 1, 1)
 
                         render.selectRenderTarget(nil)
                     end)
 
+                    local holoOffset = config.progressDisplayPos or Vector(0, 0, config.progressDisplayHeight or 35)
                     hook.add("think", "meshLoaderProgressHoloThink_" .. chip():entIndex(), function()
                         if not isValid(holo) then
                             hook.remove("think", "meshLoaderProgressHoloThink_" .. chip():entIndex())
@@ -3821,107 +4464,36 @@ if CLIENT then
                         end
 
                         local ply = player()
-                        local plyEye = ply:getEyePos()
-                        local holoPos = holo:getPos()
+                        local anchorEnt = isValid(base) and base or chip()
+                        if not isValid(ply) or not isValid(anchorEnt) then return end
 
-                        -- Hide if too far away
-                        local distance = ply:getPos():getDistance(entity:getPos())
-                        if distance > 1500 then
-                            holo:setColor(Color(0, 0, 0, 0))
+                        -- Hide if too far away (1500^2 = 2250000)
+                        local distSqr = ply:getPos():getDistanceSqr(anchorEnt:getPos())
+                        if distSqr > 2250000 then
+                            if not progressHoloHidden then
+                                progressHoloHidden = true
+                                holo:setColor(holoHideCol)
+                            end
                         else
-                            holo:setColor(Color(255, 255, 255, 254)) -- Alpha 254 prevents overlap/z-sort issues (matches engine chip)
-                            
-                            -- Follow height offset dynamically in case parent moves
-                            local offset = config.progressDisplayPos or Vector(0, 0, config.progressDisplayHeight or 35)
-                            local expectedPos = entity:localToWorld(offset)
+                            if progressHoloHidden then
+                                progressHoloHidden = false
+                                holo:setColor(holoShowCol)
+                            end
+                            local expectedPos = anchorEnt:localToWorld(holoOffset)
                             holo:setPos(expectedPos)
 
                             -- Billboard effect: Face Player Eyes
-                            local padAng = (plyEye - holoPos):getAngle()
+                            local padAng = (ply:getEyePos() - expectedPos):getAngle()
                             padAng.p = padAng.p + 90
                             padAng:rotateAroundAxis(padAng:getUp(), 90)
                             holo:setAngles(padAng)
                         end
                     end)
                 end
+                createProgressHoloDisplay()
+            else
+                startFallback3DProgress()
             end
-
-
-            hook.add("PostDrawTranslucentRenderables", "meshLoaderProgress", function()
-                if config.progressDisplayType == "hologram" then return end
-                if not config.progressData.downloading and not config.progressData.building and not config.progressData.spawning then
-                    return
-                end
-
-                local offset = config.progressDisplayPos or Vector(0, 0, config.progressDisplayHeight or 35)
-                local entity = isValid(base) and base or chip()
-                local m = entity:getMatrix()
-                m:translate(offset)
-                m:setAngles((eyePos() - m:getTranslation()):getAngle() + Angle(90, 0, 0))
-                m:rotate(Angle(0, 90, 0))
-                m:setScale(Vector(0.1, -0.1))
-
-                render.pushMatrix(m)
-
-                render.depthRange(0, 0.9)
-                local bgCol = config.progressDisplayBgColor or Color(0, 0, 0, 200)
-                if type(bgCol) == "Vector" then
-                    bgCol = Color(bgCol[1] or bgCol.x or 0, bgCol[2] or bgCol.y or 0, bgCol[3] or bgCol.z or 0, 200)
-                end
-                render.setColor(bgCol)
-                render.drawRect(-300, -90, 600, 120)
-
-                local stage = config.progressData.currentStage
-                local progress = 0
-
-                if config.progressData.downloading then
-                    progress = config.progressData.downloadProgress
-                elseif config.progressData.building then
-                    progress = config.progressData.buildProgress
-                elseif config.progressData.spawning then
-                    progress = config.progressData.spawnProgress
-                end
-
-                render.enableDepth(true)
-                render.depthRange(0, 0.8)
-                render.setFont(font)
-                render.setColor(Color(255, 255, 255))
-                render.drawSimpleText(0, -40, stage, 1, 1)
-                render.depthRange(0, 1)
-
-                if config.progressDisplayType == "bar" then
-                    render.setColor(Color(100, 100, 100))
-                    render.drawRect(-200, 0, 400, 25)
-
-                    local primaryCol = config.progressDisplayColor or Color(20, 150, 250)
-                    if type(primaryCol) == "Vector" then
-                        primaryCol = Color(primaryCol[1] or primaryCol.x or 0, primaryCol[2] or primaryCol.y or 0, primaryCol[3] or primaryCol.z or 0)
-                    end
-                    render.depthRange(0, 0.7)
-                    render.setColor(Color(primaryCol.r, primaryCol.g, primaryCol.b))
-                    render.drawRect(-200, 0, 400 * progress, 25)
-
-                    render.depthRange(0, 0.6)
-                    render.setFont(smallFont)
-                    render.setColor(Color(255, 255, 255))
-                    render.drawSimpleText(0, 13, math.floor(progress * 100) .. "%", 1, 1)
-                    render.depthRange(0, 1)
-                else
-                    render.depthRange(0, 0.85)
-                    render.setFont(smallFont)
-                    render.setColor(Color(255, 255, 255))
-
-                    if config.progressData.downloading then
-                        render.drawSimpleText(0, 10, config.progressData.downloadedMeshes .. " / " .. config.progressData.totalMeshes, 1, 1)
-                    elseif config.progressData.building then
-                        render.drawSimpleText(0, 10, config.progressData.builtMeshes .. " / " .. config.progressData.totalMeshes, 1, 1)
-                    elseif config.progressData.spawning then
-                        render.drawSimpleText(0, 10, config.progressData.spawnedMeshes .. " / " .. config.progressData.totalSpawnItems, 1, 1)
-                    end
-                    render.depthRange(0, 1)
-                end
-                render.popMatrix()
-            end)
 
             if player() == owner() then
                 enableHud(nil, true)
@@ -3935,8 +4507,8 @@ if CLIENT then
         local currentChipId = chip():entIndex()
         local isBoothEnabled = not (activeConfig and (activeConfig.EnableBooth == false or activeConfig.enableBooth == false))
         
-        -- Register this chip instance if booth is enabled
-        if isBoothEnabled then
+        -- Register this chip instance if owner and booth is enabled
+        if player() == owner() and isBoothEnabled then
             _G.MeshLoaderRegistry[currentChipId] = {
                 chipId = currentChipId,
                 id = currentChipId,
@@ -3970,27 +4542,42 @@ if CLIENT then
             }
         end
 
-                    -- Wheel Blur Monitor
-                    timer.create("meshWheelBlurMonitor_" .. currentChipId, 0.1, 0, function()
-                        if not isValid(chip()) then timer.remove("meshWheelBlurMonitor_" .. currentChipId) return end
-                        for _, wb in ipairs(wheelBlurHolos) do
-                            if isValid(wb.holo) and wb.cfg.preloadedWheelBlur then
-                                local p = resolveParent(wb.parentName) or base
-                                if isValid(p) then
-                                    local angVel = p:getAngleVelocity()
-                                    local speed = angVel and angVel:getLength() or 0
-                                    local shouldBlur = speed > (wb.threshold or 300)
-                                    if shouldBlur ~= wb.isBlurred then
-                                        wb.isBlurred = shouldBlur
-                                        local mat = wb.cfg.mat
-                                        if mat and mat.setTexture then
-                                            mat:setTexture("$basetexture", shouldBlur and wb.cfg.preloadedWheelBlur or (wb.cfg.OriginalTexture or "models/debug/debugwhite"))
+                    -- Wheel Blur Monitor (started dynamically ONLY if this chip actually has WheelBlurTexture meshes)
+                    local wheelBlurTimerName = "meshWheelBlurMonitor_" .. currentChipId
+                    local wheelBlurTimerActive = false
+                    timer.remove(wheelBlurTimerName)
+                    ensureWheelBlurMonitor = function()
+                        if wheelBlurTimerActive or #wheelBlurHolos == 0 then return end
+                        wheelBlurTimerActive = true
+                        timer.create(wheelBlurTimerName, 0.1, 0, function()
+                            if not isValid(chip()) or #wheelBlurHolos == 0 then
+                                timer.remove(wheelBlurTimerName)
+                                wheelBlurTimerActive = false
+                                return
+                            end
+                            if not hasCpuBudget(0.30, 0.45, 0.80) then return end
+                            for i = #wheelBlurHolos, 1, -1 do
+                                local wb = wheelBlurHolos[i]
+                                if not isValid(wb.holo) then
+                                    table.remove(wheelBlurHolos, i)
+                                elseif wb.cfg.preloadedWheelBlur then
+                                    local p = resolveParent(wb.parentName) or base
+                                    if isValid(p) then
+                                        local angVel = p:getAngleVelocity()
+                                        local speed = angVel and angVel:getLength() or 0
+                                        local shouldBlur = speed > (wb.threshold or 300)
+                                        if shouldBlur ~= wb.isBlurred then
+                                            wb.isBlurred = shouldBlur
+                                            local mat = wb.cfg.mat
+                                            if mat and mat.setTexture then
+                                                mat:setTexture("$basetexture", shouldBlur and wb.cfg.preloadedWheelBlur or (wb.cfg.OriginalTexture or "models/debug/debugwhite"))
+                                            end
                                         end
                                     end
                                 end
                             end
-                        end
-                    end)
+                        end)
+                    end
 
                     -- Receive part sync from server
                     net.receive("syncMeshPart", function()
@@ -4169,14 +4756,14 @@ if CLIENT then
                         mat:setMatrix("$basetexturetransform", textureMatrix)
 
                         -- Cubemap Assignment
-                        local cmName = v.CubeMapTexture or (activeConfig and activeConfig.CubeMapTexture) or "models/shiny"
-                        local okMat, Nmat = pcall(material.load, cmName)
-                        local newEnvMap = okMat and Nmat and Nmat.getTexture and Nmat:getTexture("$envmap")
-                        if newEnvMap then
-                            cachedResolvedCubemap = newEnvMap
-                            mat:setTexture("$envmap", newEnvMap)
-                        elseif cachedResolvedCubemap then
-                            mat:setTexture("$envmap", cachedResolvedCubemap)
+                        if v.UseEnvMapSpecularReflections ~= false then
+                            local entry = resolveMeshCubemap(v)
+                            if entry then
+                                cachedResolvedCubemap = entry
+                                applyCubemapToMaterial(mat, entry)
+                            elseif cachedResolvedCubemap then
+                                applyCubemapToMaterial(mat, cachedResolvedCubemap)
+                            end
                         end
 
                         return mat
@@ -4291,6 +4878,9 @@ if CLIENT then
                         net.writeBool(v.hidden or false)
                         net.writeBool(v.SuppressEngineLighting or false)
                         net.writeBool(v.isIsolatedMaterial == true)
+                        net.writeFloat(v.EnvMapContrast ~= nil and tonumber(v.EnvMapContrast) or 1)
+                        net.writeFloat(v.EnvMapSaturation ~= nil and tonumber(v.EnvMapSaturation) or 1)
+                        net.writeFloat(v.EnvMapFresnel ~= nil and tonumber(v.EnvMapFresnel) or 1)
                         net.send()
                     end
 
@@ -4305,7 +4895,7 @@ if CLIENT then
                             sc = net.readVector()
                         end
                         local hasMat = net.readBool()
-                        local col, hasPT, pt, hasET, et, pMult, eMult, pBoost, pExp, rBoost, rExp, hidden, supLight, isIsolated
+                        local col, hasPT, pt, hasET, et, pMult, eMult, pBoost, pExp, rBoost, rExp, hidden, supLight, isIsolated, eCon, eSat, eFre
                         if hasMat then
                             col = Color(net.readUInt(8), net.readUInt(8), net.readUInt(8), net.readUInt(8))
                             hasPT = net.readBool()
@@ -4321,6 +4911,9 @@ if CLIENT then
                             hidden = net.readBool()
                             supLight = net.readBool()
                             isIsolated = net.readBool()
+                            eCon = net.readFloat()
+                            eSat = net.readFloat()
+                            eFre = net.readFloat()
                         end
                         
                         local v = activeConfig and activeConfig.meshes and activeConfig.meshes[meshIdx]
@@ -4352,6 +4945,9 @@ if CLIENT then
                                 v.RimLightExp = rExp or v.RimLightExp or 4
                                 v.hidden = hidden
                                 v.SuppressEngineLighting = supLight
+                                if eCon ~= nil then v.EnvMapContrast = eCon end
+                                if eSat ~= nil then v.EnvMapSaturation = eSat end
+                                if eFre ~= nil then v.EnvMapFresnel = eFre end
                             end
                             
                             for _, holo in ipairs(spawnedHolograms) do
@@ -4388,14 +4984,19 @@ if CLIENT then
                             m.ColorAndAlpha = m.OriginalColor and Color(m.OriginalColor.r, m.OriginalColor.g, m.OriginalColor.b, m.OriginalColor.a or 255) or Color(255, 255, 255, 255)
                             local origP = m.OriginalPhong or Vector(1, 1, 1)
                             local origE = m.OriginalEnvMap or Vector(0.2, 0.2, 0.2)
-                            m.ActivePhongTint = Color(math.clamp(math.floor(origP[1] * 255), 0, 255), math.clamp(math.floor(origP[2] * 255), 0, 255), math.clamp(math.floor(origP[3] * 255), 0, 255), 255)
-                            m.ActiveEnvMapTint = Color(math.clamp(math.floor(origE[1] * 255), 0, 255), math.clamp(math.floor(origE[2] * 255), 0, 255), math.clamp(math.floor(origE[3] * 255), 0, 255), 255)
-                            m.ActivePhongMult = 1
-                            m.ActiveEnvMapMult = 1
+                            m.PhongTint = Vector(origP[1], origP[2], origP[3])
+                            m.EnvMapShinyness = Vector(origE[1], origE[2], origE[3])
+                            m.ActivePhongTint = m.OriginalPhongTint and Color(m.OriginalPhongTint.r, m.OriginalPhongTint.g, m.OriginalPhongTint.b, 255) or Color(math.clamp(math.floor(origP[1] * 255), 0, 255), math.clamp(math.floor(origP[2] * 255), 0, 255), math.clamp(math.floor(origP[3] * 255), 0, 255), 255)
+                            m.ActiveEnvMapTint = m.OriginalEnvMapTint and Color(m.OriginalEnvMapTint.r, m.OriginalEnvMapTint.g, m.OriginalEnvMapTint.b, 255) or Color(math.clamp(math.floor(origE[1] * 255), 0, 255), math.clamp(math.floor(origE[2] * 255), 0, 255), math.clamp(math.floor(origE[3] * 255), 0, 255), 255)
+                            m.ActivePhongMult = m.OriginalPhongMult or 1
+                            m.ActiveEnvMapMult = m.OriginalEnvMapMult or 1
                             m.PhongBoost = m.OriginalPhongBoost or 1
                             m.PhongExp = m.OriginalPhongExp or 64
                             m.RimLightBoost = m.OriginalRimLightBoost or 0.25
                             m.RimLightExp = m.OriginalRimLightExp or 4
+                            m.EnvMapContrast = m.OriginalEnvMapContrast ~= nil and m.OriginalEnvMapContrast or 1
+                            m.EnvMapSaturation = m.OriginalEnvMapSaturation ~= nil and m.OriginalEnvMapSaturation or 1
+                            m.EnvMapFresnel = m.OriginalEnvMapFresnel ~= nil and m.OriginalEnvMapFresnel or 1
                             applyMeshMaterialOverrides(m)
                         end
                         
@@ -4406,20 +5007,28 @@ if CLIENT then
                             end
                         end
                         for cmd, defState in pairs(defaultCommandColors or {}) do
+                            local defPM = defState.phongMult or 1
+                            local defEM = defState.envMapMult or 1
+                            local defEC = defState.envMapContrast ~= nil and defState.envMapContrast or 1
+                            local defES = defState.envMapSaturation ~= nil and defState.envMapSaturation or 1
+                            local defEF = defState.envMapFresnel ~= nil and defState.envMapFresnel or 1
                             currentCommandColors[cmd] = {
                                 color = Color(defState.color.r, defState.color.g, defState.color.b, defState.color.a or 255),
                                 phongTint = Color(defState.phongTint.r, defState.phongTint.g, defState.phongTint.b, 255),
                                 envMapTint = Color(defState.envMapTint.r, defState.envMapTint.g, defState.envMapTint.b, 255),
-                                phongMult = 1,
-                                envMapMult = 1,
+                                phongMult = defPM,
+                                envMapMult = defEM,
                                 phongBoost = defState.phongBoost or 1,
                                 phongExp = defState.phongExp or 64,
                                 rimLightBoost = defState.rimLightBoost or 0.25,
-                                rimLightExp = defState.rimLightExp or 4
+                                rimLightExp = defState.rimLightExp or 4,
+                                envMapContrast = defEC,
+                                envMapSaturation = defES,
+                                envMapFresnel = defEF
                             }
                             for _, v in ipairs(activeConfig and activeConfig.meshes or {}) do
                                 if v.ColorCommand and v.ColorCommand:lower() == cmd then
-                                    applyColorCommandUpdate(v, defState.color, defState.phongTint, defState.envMapTint, 1, 1, defState.phongBoost, defState.phongExp, defState.rimLightBoost, defState.rimLightExp)
+                                    applyColorCommandUpdate(v, defState.color, defState.phongTint, defState.envMapTint, defPM, defEM, defState.phongBoost, defState.phongExp, defState.rimLightBoost, defState.rimLightExp, defEC, defES, defEF)
                                 end
                             end
                             if sendColorUpdate then
@@ -4451,12 +5060,6 @@ if CLIENT then
                     end
 
                     local function resetAllSettings()
-                        boothDraggingSlider = nil
-                        boothSliderInputId = nil
-                        boothHexInputActive = false
-                        boothPresetInputActive = false
-                        if setPresetInputActive then setPresetInputActive(false) end
-
                         for _, reg in pairs(_G.MeshLoaderRegistry or {}) do
                             if reg.resetSingleChipSettings then
                                 pcall(reg.resetSingleChipSettings)
@@ -4479,46 +5082,49 @@ if CLIENT then
 
                     local myModuleName = activeConfig.meshName or ("Module #" .. currentChipId)
 
-                    -- Handover and initialize UI module
-                    if not _G.MeshLoaderUI or not _G.MeshLoaderUI.init then
-                        dofile("mesh_loaders_new/mesh_loader_ui.txt")
-                    end
+                    -- Only load and initialize the interactive Booth UI module for the chip owner
+                    -- (Non-owners never use !booth / presets / camera controls, saving 11 hooks + 5000-line parse per chip)
+                    if player() == owner() then
+                        if not _G.MeshLoaderUI or not _G.MeshLoaderUI.init then
+                            dofile("mesh_loaders_new/mesh_loader_ui.txt")
+                        end
 
-                    if _G.MeshLoaderUI and _G.MeshLoaderUI.init then
-                        local ok, err = pcall(_G.MeshLoaderUI.init, {
-                            currentChipId = currentChipId,
-                            activeConfig = activeConfig,
-                            myModuleName = myModuleName,
-                            getBase = function() return base end,
-                            base = base,
-                            isBoothEnabled = isBoothEnabled,
-                            registeredColorCommands = registeredColorCommands,
-                            currentCommandColors = currentCommandColors,
-                            defaultCommandColors = defaultCommandColors,
-                            spawnedHolograms = spawnedHolograms,
-                            activeWireSwaps = activeWireSwaps,
-                            registeredParts = registeredParts,
-                            activePartVariants = activePartVariants,
-                            setPartVariant = setPartVariant,
-                            updatePartVisibility = updatePartVisibility,
-                            sendColorUpdate = sendColorUpdate,
-                            applyMeshMaterialOverrides = applyMeshMaterialOverrides,
-                            applyColorCommandUpdate = applyColorCommandUpdate,
-                            applyHoloSwaps = applyHoloSwaps,
-                            decoupleSubmeshMaterial = decoupleSubmeshMaterial,
-                            relinkSubmeshMaterial = relinkSubmeshMaterial,
-                            resetSingleChipSettings = resetSingleChipSettings,
-                            resetAllSettings = resetAllSettings,
-                            savePreset = savePreset,
-                            loadPreset = loadPreset,
-                            deletePreset = deletePreset,
-                            refreshPresetList = refreshPresetList,
-                            resolveParent = resolveParent,
-                            sendSubmeshUpdate = sendSubmeshUpdate,
-                            updateHoloTransforms = updateHoloTransforms,
-                        })
-                        if not ok then
-                            print(Color(255, 100, 100), "[MeshLoader] UI Init Error: ", err)
+                        if _G.MeshLoaderUI and _G.MeshLoaderUI.init then
+                            local ok, err = pcall(_G.MeshLoaderUI.init, {
+                                currentChipId = currentChipId,
+                                activeConfig = activeConfig,
+                                myModuleName = myModuleName,
+                                getBase = function() return base end,
+                                base = base,
+                                isBoothEnabled = isBoothEnabled,
+                                registeredColorCommands = registeredColorCommands,
+                                currentCommandColors = currentCommandColors,
+                                defaultCommandColors = defaultCommandColors,
+                                spawnedHolograms = spawnedHolograms,
+                                activeWireSwaps = activeWireSwaps,
+                                registeredParts = registeredParts,
+                                activePartVariants = activePartVariants,
+                                setPartVariant = setPartVariant,
+                                updatePartVisibility = updatePartVisibility,
+                                sendColorUpdate = sendColorUpdate,
+                                applyMeshMaterialOverrides = applyMeshMaterialOverrides,
+                                applyColorCommandUpdate = applyColorCommandUpdate,
+                                applyHoloSwaps = applyHoloSwaps,
+                                decoupleSubmeshMaterial = decoupleSubmeshMaterial,
+                                relinkSubmeshMaterial = relinkSubmeshMaterial,
+                                resetSingleChipSettings = resetSingleChipSettings,
+                                resetAllSettings = resetAllSettings,
+                                savePreset = savePreset,
+                                loadPreset = loadPreset,
+                                deletePreset = deletePreset,
+                                refreshPresetList = refreshPresetList,
+                                resolveParent = resolveParent,
+                                sendSubmeshUpdate = sendSubmeshUpdate,
+                                updateHoloTransforms = updateHoloTransforms,
+                            })
+                            if not ok then
+                                print(Color(255, 100, 100), "[MeshLoader] UI Init Error: ", err)
+                            end
                         end
                     end
     end
@@ -4617,7 +5223,14 @@ else -- SERVER
         local maxQueue = 500
         local processed = 0
         local scannedConstraints = {}
+        local qMax = chip():getQuotaMax()
+        local function getChildrenSafe(e)
+            return e:getChildren()
+        end
         while processed < #entityList and processed < maxQueue do
+            if qMax and qMax > 0 and processed % 16 == 0 and chip():getQuotaUsed() >= qMax * 0.6 then
+                break
+            end
             processed = processed + 1
             local current = entityList[processed]
             if isValid(current) then
@@ -4626,7 +5239,7 @@ else -- SERVER
                     addEnt(parent)
                 end
                 
-                local okChildren, children = pcall(function() return current:getChildren() end)
+                local okChildren, children = pcall(getChildrenSafe, current)
                 if okChildren and type(children) == "table" then
                     for _, child in ipairs(children) do
                         if isValid(child) and not vehicleSet[child] then
@@ -4672,6 +5285,11 @@ else -- SERVER
     local lastSentVehicleId = -1
     local function sendVehicleConstrainedEntities(ply, force)
         if not isValid(chip()) then return end
+        local own = owner()
+        -- Constrained vehicle list is only used by the owner's Booth UI / targeting
+        if ply and ply ~= own then return end
+        local targetPly = ply or own
+        if not isValid(targetPly) then return end
         if net.getBytesLeft() < 128 then return end
         local _, rawEntityList, vId = getVehicleEntities(force)
         vId = tonumber(vId) or 0
@@ -4697,11 +5315,7 @@ else -- SERVER
                 net.writeUInt(ent:entIndex(), 16)
             end
         end
-        if isValid(ply) then
-            net.send(ply)
-        elseif not ply then
-            net.send(find.allPlayers())
-        end
+        net.send(targetPly)
     end
 
     local function isLookingAtVehicle(ply)
@@ -4958,9 +5572,8 @@ else -- SERVER
         
         wire.adjustInputs(inputNames, inputTypes)
         
-        -- Force re-broadcast all parent states after multiple delays
-        -- This handles AdvDupe2 wiring which connects AFTER the chip initializes
-        -- Multiple delays help in Multiplayer where entity replication takes time
+        -- Force re-broadcast all parent states after AdvDupe2 wiring connects
+        -- (monitorBase sends Base + constrained entities on the next tick, avoiding duplicate BFS scans)
         local function forceRebroadcast()
             if not isValid(chip()) then return end
             for _, parentName in ipairs(trackedParentEntities) do
@@ -4969,7 +5582,6 @@ else -- SERVER
             lastBase = nil
             lastChips = nil
             lastMarker = nil
-            sendVehicleConstrainedEntities()
         end
         
         timer.simple(0.2, forceRebroadcast)
@@ -5119,6 +5731,9 @@ else -- SERVER
                         local pExp = prevSt.phongExp or 64
                         local rBoost = prevSt.rimLightBoost or 0.25
                         local rExp = prevSt.rimLightExp or 4
+                        local eCon = prevSt.envMapContrast ~= nil and prevSt.envMapContrast or 1
+                        local eSat = prevSt.envMapSaturation ~= nil and prevSt.envMapSaturation or 1
+                        local eFre = prevSt.envMapFresnel ~= nil and prevSt.envMapFresnel or 1
                         
                         serverStoredColors[cmdLower] = {
                             color = baseColor,
@@ -5129,7 +5744,10 @@ else -- SERVER
                             phongBoost = pBoost,
                             phongExp = pExp,
                             rimLightBoost = rBoost,
-                            rimLightExp = rExp
+                            rimLightExp = rExp,
+                            envMapContrast = eCon,
+                            envMapSaturation = eSat,
+                            envMapFresnel = eFre
                         }
                         
                         -- Broadcast update to everyone
@@ -5164,6 +5782,9 @@ else -- SERVER
                         net.writeUInt(math.clamp(math.floor(pExp), 1, 2048), 12)
                         net.writeFloat(rBoost)
                         net.writeUInt(math.clamp(math.floor(rExp), 1, 2048), 12)
+                        net.writeFloat(eCon)
+                        net.writeFloat(eSat)
+                        net.writeFloat(eFre)
                         net.send(find.allPlayers())
                         
                         return ""
@@ -5192,6 +5813,9 @@ else -- SERVER
         local phongExp = net.readUInt(12)
         local rimLightBoost = net.readFloat()
         local rimLightExp = net.readUInt(12)
+        local envMapContrast = net.readFloat()
+        local envMapSaturation = net.readFloat()
+        local envMapFresnel = net.readFloat()
 
         serverStoredColors[cmd:lower()] = {
             color = Color(r, g, b, a),
@@ -5202,7 +5826,10 @@ else -- SERVER
             phongBoost = phongBoost,
             phongExp = phongExp,
             rimLightBoost = rimLightBoost,
-            rimLightExp = rimLightExp
+            rimLightExp = rimLightExp,
+            envMapContrast = envMapContrast,
+            envMapSaturation = envMapSaturation,
+            envMapFresnel = envMapFresnel
         }
 
         net.start("syncMeshColor")
@@ -5229,6 +5856,9 @@ else -- SERVER
         net.writeUInt(math.clamp(math.floor(phongExp), 1, 2048), 12)
         net.writeFloat(rimLightBoost)
         net.writeUInt(math.clamp(math.floor(rimLightExp), 1, 2048), 12)
+        net.writeFloat(envMapContrast)
+        net.writeFloat(envMapSaturation)
+        net.writeFloat(envMapFresnel)
         net.send(find.allPlayers())
     end)
 
@@ -5272,7 +5902,7 @@ else -- SERVER
         end
         
         local hasMat = net.readBool()
-        local col, hasPhongTint, phongTint, hasEnvMapTint, envMapTint, phongMult, envMapMult, phongBoost, phongExp, rimLightBoost, rimLightExp, hidden, suppressLighting, isIsolated
+        local col, hasPhongTint, phongTint, hasEnvMapTint, envMapTint, phongMult, envMapMult, phongBoost, phongExp, rimLightBoost, rimLightExp, hidden, suppressLighting, isIsolated, envMapContrast, envMapSaturation, envMapFresnel
         if hasMat then
             col = Color(net.readUInt(8), net.readUInt(8), net.readUInt(8), net.readUInt(8))
             hasPhongTint = net.readBool()
@@ -5288,6 +5918,9 @@ else -- SERVER
             hidden = net.readBool()
             suppressLighting = net.readBool()
             isIsolated = net.readBool()
+            envMapContrast = net.readFloat()
+            envMapSaturation = net.readFloat()
+            envMapFresnel = net.readFloat()
         end
         
         serverStoredSubmeshes[meshIdx] = serverStoredSubmeshes[meshIdx] or {}
@@ -5310,6 +5943,9 @@ else -- SERVER
             st.hidden = hidden
             st.suppressLighting = suppressLighting
             st.isIsolatedMaterial = isIsolated
+            st.envMapContrast = envMapContrast
+            st.envMapSaturation = envMapSaturation
+            st.envMapFresnel = envMapFresnel
         end
         
         -- Broadcast to all players
@@ -5348,6 +5984,9 @@ else -- SERVER
             net.writeBool(hidden)
             net.writeBool(suppressLighting)
             net.writeBool(isIsolated or false)
+            net.writeFloat(envMapContrast)
+            net.writeFloat(envMapSaturation)
+            net.writeFloat(envMapFresnel)
         end
         net.send(find.allPlayers())
     end)
@@ -5384,16 +6023,6 @@ else -- SERVER
         net.send(ply)
     end)
 
-    net.receive("clientUpdateBoothPos", function(_, ply)
-        if ply ~= owner() then return end
-        local wx = net.readInt(16)
-        local wy = net.readInt(16)
-        net.start("syncBoothPos")
-        net.writeInt(wx, 16)
-        net.writeInt(wy, 16)
-        net.send(ply)
-    end)
-
     net.receive("reportMeshStatus", function(_, ply)
         local status = net.readTable()
         clientMeshes[ply] = status
@@ -5425,8 +6054,6 @@ else -- SERVER
         net.writeEntity(currentBase)
         net.send(ply)
         
-        sendVehicleConstrainedEntities(ply)
-        
         for _, parentName in ipairs(trackedParentEntities) do
             local parentEnt = wire.ports[parentName]
             if isValid(parentEnt) then
@@ -5436,6 +6063,10 @@ else -- SERVER
                 net.writeUInt(parentEnt:entIndex(), 16)
                 net.send(ply)
             end
+        end
+
+        if ply == owner() then
+            sendVehicleConstrainedEntities(ply)
         end
         
         for _, inputName in ipairs(trackedNormalInputs) do
@@ -5503,6 +6134,9 @@ else -- SERVER
             net.writeUInt(math.clamp(math.floor(state.phongExp or 64), 1, 2048), 12)
             net.writeFloat(state.rimLightBoost or 0.25)
             net.writeUInt(math.clamp(math.floor(state.rimLightExp or 4), 1, 2048), 12)
+            net.writeFloat(state.envMapContrast ~= nil and state.envMapContrast or 1)
+            net.writeFloat(state.envMapSaturation ~= nil and state.envMapSaturation or 1)
+            net.writeFloat(state.envMapFresnel ~= nil and state.envMapFresnel or 1)
             net.send(ply)
         end
 
@@ -5546,6 +6180,9 @@ else -- SERVER
                 net.writeBool(st.hidden or false)
                 net.writeBool(st.suppressLighting or false)
                 net.writeBool(st.isIsolatedMaterial == true)
+                net.writeFloat(st.envMapContrast ~= nil and st.envMapContrast or 1)
+                net.writeFloat(st.envMapSaturation ~= nil and st.envMapSaturation or 1)
+                net.writeFloat(st.envMapFresnel ~= nil and st.envMapFresnel or 1)
             end
             net.send(ply)
         end
@@ -5580,6 +6217,7 @@ else -- SERVER
             chipsChanged = true
         end
 
+        local needSendConstrained = false
         if currentBase ~= lastBase or chipsChanged then
             lastBase = currentBase
             if type(currentChips) == "table" then
@@ -5593,7 +6231,7 @@ else -- SERVER
             net.start("sendBase")
             net.writeEntity(isValid(currentBase) and currentBase or chip())
             net.send(find.allPlayers())
-            sendVehicleConstrainedEntities(nil, true)
+            needSendConstrained = true
         end
         
         for _, parentName in ipairs(trackedParentEntities) do
@@ -5609,6 +6247,10 @@ else -- SERVER
                 net.writeUInt(entToSend:entIndex(), 16)
                 net.send(find.allPlayers())
             end
+        end
+
+        if needSendConstrained then
+            sendVehicleConstrainedEntities(nil, true)
         end
         
         for _, inputName in ipairs(trackedNormalInputs) do
