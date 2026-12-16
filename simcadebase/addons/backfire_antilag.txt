@@ -74,30 +74,128 @@ return function(options)
 
     local name = "BackfireAntiLag"
     if CLIENT then
-        local playSound, soundEntry, emitter, flashMat
+        local playSound, soundEntry, emitter, emitterOrigin
+        local matCache, loggedErrors, activeParticles = {}, {}, {}
+
+        local function logOnce(key, err)
+            if loggedErrors[key] then return end
+            loggedErrors[key] = true
+            local msg = (type(err) == "table" and err.message) and err.message or tostring(err)
+            print("[BackfireAntiLag] " .. key .. ": " .. msg)
+        end
+
+        local function getMat(path)
+            path = path or "effects/muzzleflash1"
+            if matCache[path] == nil then
+                local ok, m = pcall(material.load, path)
+                matCache[path] = (ok and m) or false
+            end
+            return matCache[path] or nil
+        end
+
+        local function ensureEmitter(pos)
+            if not (particle and particle.create) then return nil end
+            if hasPermission and not hasPermission("particle.create") then return nil end
+            if emitter and emitterOrigin and emitterOrigin:getDistance(pos) > 2048 then
+                if emitter.destroy then pcall(emitter.destroy, emitter) end
+                emitter = nil
+            end
+            if not emitter then
+                local ok, em = pcall(particle.create, pos, false)
+                if ok and em then
+                    emitter = em
+                    emitterOrigin = pos
+                else
+                    logOnce("particle.create", em)
+                    return nil
+                end
+            elseif emitter.setPos then
+                pcall(emitter.setPos, emitter, pos)
+            end
+            return emitter
+        end
+
         local function flash(ent, spec)
-            local pos = ent:getPos()
-            local scale = spec.scale or 1
-            if spec.effecttype == "custom" then
-                flashMat = flashMat or material.load("effects/muzzleflash1")
-                emitter = emitter or particle.create(pos, false)
-                if emitter.setPos then emitter:setPos(pos) end
-                local puff = emitter:add(flashMat, pos, 20 * scale, 35 * scale, 0, 0, 255, 0, 0.08)
-                if puff then puff:setVelocity(ent:getForward() * -100) end
-            elseif spec.effecttype == "particle" then
-                particleEffect.attach(ent, spec.effectname, 1, {origin = pos, angles = ent:getAngles()})
-            elseif spec.effecttype == "effect" then
-                local fx = effect.create()
-                fx:setEntity(ent)
-                fx:setOrigin(pos)
-                fx:setAngles(ent:getAngles())
-                fx:setScale(scale)
-                if fx.play then fx:play(spec.effectname) else effect.play(spec.effectname, fx) end
+            local effectType = spec.effecttype or spec.EffectType
+            local effectName = spec.effectname or spec.EffectName
+            local scale = spec.scale or spec.EffectScale or 1
+            local pos = spec.offset and ent:localToWorld(spec.offset) or ent:getPos()
+            local ang = spec.angleOffset and ent:localToWorldAngles(spec.angleOffset) or ent:getAngles()
+
+            if effectType == "custom" then
+                local em = ensureEmitter(pos)
+                if not em then return end
+                if em.getParticlesLeft and em:getParticlesLeft() == 0 then return end
+                local mat = getMat(spec.material)
+                if not mat then return end
+                local puff = em:add(mat, pos, 20 * scale, 35 * scale, 0, 0, 255, 0, spec.duration or 0.08)
+                if puff then
+                    if puff.setVelocity then puff:setVelocity(ang:getForward() * -100) end
+                    if puff.setRoll then puff:setRoll(math.random(-314, 314) / 100) end
+                    if spec.color and puff.setColor then puff:setColor(spec.color) end
+                end
+            elseif effectType == "particle" then
+                if not (effectName and particleEffect and particleEffect.attach) then return end
+                if hasPermission and not hasPermission("particleEffect.attach", ent) then return end
+                local pattach = spec.pattach or (PATTACH and PATTACH.ABSORIGIN_FOLLOW) or 1
+                local pe = particleEffect.attach(ent, effectName, pattach, spec.options)
+                if pe then
+                    activeParticles[pe] = true
+                    timer.simple(math.max(0.05, spec.duration or 0.35), function()
+                        activeParticles[pe] = nil
+                        if pe.isValid and pe:isValid() and pe.destroy then
+                            pcall(pe.destroy, pe)
+                        end
+                    end)
+                end
+            elseif effectType == "effect" then
+                if not (effectName and effect and effect.create) then return end
+                if hasPermission and not hasPermission("effect.create") then return end
+                if effect.canCreate and not effect.canCreate() then return end
+                local data = {
+                    entity = ent,
+                    origin = pos,
+                    angles = ang,
+                    scale = scale,
+                }
+                if spec.attachment ~= nil then data.attachment = spec.attachment end
+                if spec.flags ~= nil then data.flags = spec.flags end
+                if spec.magnitude ~= nil then data.magnitude = spec.magnitude end
+                if spec.radius ~= nil then data.radius = spec.radius end
+                if spec.normal ~= nil then data.normal = spec.normal end
+                if spec.color ~= nil then data.color = spec.color end
+                if spec.start ~= nil then data.start = spec.start end
+                if spec.hitbox ~= nil then data.hitbox = spec.hitbox end
+                if spec.damagetype ~= nil then data.damagetype = spec.damagetype end
+                if spec.materialindex ~= nil then data.materialindex = spec.materialindex end
+                if spec.surfaceprop ~= nil then data.surfaceprop = spec.surfaceprop end
+
+                local ok, err = pcall(effect.create, effectName, data)
+                if not ok then
+                    if effect.canCreate == nil then
+                        -- Legacy StarfallEx fallback (pre-table effect.create())
+                        local okLeg, fx = pcall(effect.create)
+                        if okLeg and fx then
+                            fx:setEntity(ent)
+                            fx:setOrigin(pos)
+                            fx:setAngles(ang)
+                            fx:setScale(scale)
+                            if fx.play then fx:play(effectName) elseif effect.play then effect.play(effectName, fx) end
+                            return
+                        end
+                    end
+                    logOnce("effect:" .. tostring(effectName), err)
+                end
             end
         end
 
         local function play(ent)
-            for _, spec in ipairs(cfg.Effects) do pcall(flash, ent, spec) end
+            for _, spec in ipairs(cfg.Effects) do
+                local ok, err = pcall(flash, ent, spec)
+                if not ok then
+                    logOnce("flash:" .. tostring(spec.effectname or spec.effecttype), err)
+                end
+            end
             if playSound then playSound(ent, ent:getPos(), soundEntry) end
         end
 
@@ -122,7 +220,14 @@ return function(options)
                 end
             end,
             OnCleanup = function()
-                if emitter and emitter.destroy then emitter:destroy() end
+                if emitter and emitter.destroy then pcall(emitter.destroy, emitter) end
+                emitter = nil
+                for pe in pairs(activeParticles) do
+                    if pe.isValid and pe:isValid() and pe.destroy then
+                        pcall(pe.destroy, pe)
+                    end
+                end
+                activeParticles = {}
             end,
         }
     end
@@ -156,7 +261,8 @@ return function(options)
             local lowThrottle = throttle <= cfg.OverrunThrottleDrop
             local lift = lowThrottle and prevThrottle > cfg.OverrunThrottleDrop and loaded >= cfg.OverrunMinLoadTime
             local drop = math.clamp((prevThrottle - throttle) / math.max(0.01, cfg.OverrunThrottleDrop), 0.25, 1)
-            local down = gear > 0 and rpm > cfg.DownshiftMinRPM and throttle <= cfg.DownshiftThrottleMax and cfg.EnableDownshiftPops
+            local downThrottle = s.downshiftBlip and 0 or throttle
+            local down = gear > 0 and rpm > cfg.DownshiftMinRPM and downThrottle <= cfg.DownshiftThrottleMax and cfg.EnableDownshiftPops
             local shifted = down and prevGear > gear
             local kick = math.clamp((rpm - prevRPM) / math.max(1, limiter * 0.18), 0.55, 1)
             prevThrottle, prevRPM, prevGear = throttle, rpm, gear
@@ -181,7 +287,7 @@ return function(options)
             elseif limiting and chance(cfg.RevLimitPopChance * math.max(0.5, factor) * dt) then
                 source, startBurst = "RevLimit", true
             elseif down and shifted and chance(cfg.DownshiftPopChance * math.max(0.35, factor) * kick
-                * math.max(0.35, 1 - throttle / math.max(0.01, cfg.DownshiftThrottleMax))) then
+                * math.max(0.35, 1 - downThrottle / math.max(0.01, cfg.DownshiftThrottleMax))) then
                 source, startBurst = "Downshift", true
             elseif overrun and lift and chance(cfg.OverrunPopChance * factor * drop) then
                 source, startBurst = "Overrun", true
@@ -203,8 +309,13 @@ return function(options)
             nextBurst = now + range(cfg.BurstIntervalMin, cfg.BurstIntervalMax)
             nextPop = now + math.max(0.10, range(cfg[source .. "CooldownMin"], cfg[source .. "CooldownMax"]))
             local exhausts = {}
-            for _, ent in ipairs(ctx.getWireInput("Exhausts") or {}) do
-                if isValid(ent) then exhausts[#exhausts + 1] = ent:entIndex() end
+            local rawExhausts = ctx.getWireInput("Exhausts") or (wire and wire.ports and wire.ports.Exhausts)
+            if type(rawExhausts) == "table" then
+                for _, ent in pairs(rawExhausts) do
+                    if isValid(ent) then exhausts[#exhausts + 1] = ent:entIndex() end
+                end
+            elseif isValid(rawExhausts) then
+                exhausts[1] = rawExhausts:entIndex()
             end
             ctx.emitEvent(name, exhausts)
         end,

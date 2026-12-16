@@ -237,6 +237,8 @@ function Chassis:place(x, y, headingRad, gz)
     self.drivelineOscW, self.drivelineOscV = 0, 0
     self._prevShiftGear, self._prevShiftEngaged = 2, false
     self._shiftFromW, self._shiftPending, self._prevDriveTq, self._shuntTqAvg = nil, false, 0, 0
+    self._blipArmed, self.blipActive, self.blipThrottle, self.blipTimer = false, false, 0, 0
+    self.blipTargetW, self.blipTargetGear, self._blipClutchMode, self._lastShiftReq = 0, nil, false, nil
     self._baseRpm = c[124]
     local d = self.dt
     d.gear = 2; d.req = 2; d.state = 1; d.clutch = 0; d.last = 0; d.shifting = 0; d.mem = 0; d.grind = nil; d.mode = 0
@@ -480,6 +482,7 @@ function Chassis:setAutoRange(range)
     self.autoRange = range
     self.drv.gear, self.drv.reversing = request, range == 1
     d.gear, d.req, d.shifting, d.grind = gear, gear, 0, nil
+    self:clearDownshiftBlip()
     if gear == 1 then d.state, d.clutch = 1, 0 end
 end
 
@@ -499,6 +502,7 @@ function Chassis:setManual(on)
     self.uphillHoldActive = false
     self._gradeHoldActive = false
     self._gradeHuntHoldUntil = 0
+    self:clearDownshiftBlip()
     if d then
         d.shifting = 0
         d.grind = nil
@@ -578,6 +582,7 @@ function Chassis:resetGear()
         self.dt.shifting = 0
         self.dt.grind = nil
     end
+    self:clearDownshiftBlip()
 end
 function Chassis:clutchSet(a)
     local d = self.dt
@@ -674,6 +679,7 @@ function Chassis:updateDriverState(dt)
         end
     end
     local v12 = D.thr
+    self._rawDriverThr = v12
     if (self.throttleRiseTime or 0) > 0 then
         if v12 > E.T then
             v12 = E.T + (v12 - E.T) * (1 - math.exp(-dt / self.throttleRiseTime))
@@ -685,7 +691,9 @@ function Chassis:updateDriverState(dt)
     end
     self:steerWheels(self.steer.u16)
     if self.dt.shifting ~= 0 then
-        v12 = 0
+        v12 = self.blipActive and (self.blipThrottle or 0) or 0
+    elseif self.blipActive and (self.blipThrottle or 0) > v12 then
+        v12 = self.blipThrottle
     end
     E.T = v12
     if D.want > 1 and D.want <= self.top + 1 then
@@ -797,6 +805,7 @@ function Chassis:gearRequest(a2, a3in, dt)
                         d.gear = a2
                         d.req = a2
                         d.shifting = 0
+                        self:tryStartDownshiftBlip(g, a2, true)
                     else
                         d.req = a2
                         d.shifting = 0
@@ -1317,7 +1326,7 @@ end
 function Chassis:gearRatio(g)
     return (self.gearRatioMap and self.gearRatioMap[g]) or self.c[116 + (g or 1)] or 0
 end
-function Chassis:shaftW()
+function Chassis:shaftWForGear(g)
     local c, W = self.c, self.wheels
     local v2 = 0
     local sp = c[112]
@@ -1326,7 +1335,126 @@ function Chassis:shaftW()
         v2 = v2 + (W[1].w + W[0].w) * 0.5 * c[110]
         if sp >= 0.0010000000474974513 then v2 = v2 * 0.5 end
     end
-    return v2 * self:gearRatio(self.dt.gear)
+    return v2 * self:gearRatio(g)
+end
+function Chassis:shaftW()
+    return self:shaftWForGear(self.dt.gear)
+end
+function Chassis:clearDownshiftBlip()
+    self._blipArmed = false
+    self.blipActive = false
+    self.blipThrottle = 0
+    self.blipTimer = 0
+    self.blipTargetW = 0
+    self.blipTargetGear = nil
+    self._blipClutchMode = false
+end
+function Chassis:tryStartDownshiftBlip(fromGear, toGear, clutchMode)
+    if not self.downshiftBlip or self.ignitionRunning == false then return false end
+    local mode = self.downshiftBlipMode or "both"
+    if mode == "auto" and self.manualBox then return false end
+    if mode == "manual" and not self.manualBox then return false end
+    local isDown = (fromGear >= 2 and toGear >= 2 and toGear < fromGear)
+        or (fromGear < 0 and toGear <= 0 and toGear > fromGear)
+    if not isDown then return false end
+    local drvThr = self._rawDriverThr or (self.drv and self.drv.thr) or 0
+    if drvThr > (self.downshiftBlipMaxDriverThr or 1.0) then return false end
+    local syncW = self:shaftWForGear(toGear)
+    if syncW <= 0 then return false end
+    local syncRPM = syncW * RPM
+    local idleRPM = self.c[124] or 800
+    if syncRPM <= idleRPM + 150 then return false end
+    local limiterRPM = self.c[126] or 8000
+    local maxTargetRPM = min((self.c[125] or limiterRPM) * 1.02, limiterRPM - 80)
+    local targetRPM = min(syncRPM * (self.downshiftBlipRPMRatio or 1.02), maxTargetRPM)
+    local curRPM = (self.eng and self.eng.w or 0) * RPM
+    if (targetRPM - curRPM) < (self.downshiftBlipMinRPMDelta or 350) then return false end
+
+    local duration = self.downshiftBlipDuration or 0.25
+    self.blipTargetGear = toGear
+    self.blipTargetW = targetRPM * RAD_RPM
+    self.blipTimer = 0
+    self.blipThrottle = 0
+    self._blipClutchMode = clutchMode == true
+    if clutchMode then
+        self._blipArmed = false
+        self.blipActive = true
+    else
+        local openTime = (self.dt.clutch or 0) / max(1, (self.c[115] or 10) * (self.clutchK or 1) * 3) + (self.shiftDelay or 0)
+        if openTime <= duration * 1.15 then
+            self._blipArmed = false
+            self.blipActive = true
+        else
+            self._blipArmed = true
+            self.blipActive = false
+        end
+    end
+    return true
+end
+function Chassis:updateDownshiftBlip(h)
+    if not (self._blipArmed or self.blipActive) then
+        self.blipThrottle = 0
+        return
+    end
+    local d, E = self.dt, self.eng
+    if not self.downshiftBlip or self.ignitionRunning == false or not self.blipTargetGear or self.blipTargetGear == 1 then
+        self:clearDownshiftBlip()
+        return
+    end
+    if self._blipClutchMode then
+        if d.mode ~= 3 or d.state ~= 1 or d.gear ~= self.blipTargetGear then
+            self:clearDownshiftBlip()
+            return
+        end
+    else
+        if d.shifting == 0 or d.req ~= self.blipTargetGear then
+            self:clearDownshiftBlip()
+            return
+        end
+    end
+
+    local syncW = self:shaftWForGear(self.blipTargetGear)
+    if syncW <= 0 then
+        self:clearDownshiftBlip()
+        return
+    end
+    local limiterRPM = self.c[126] or 8000
+    local maxTargetRPM = min((self.c[125] or limiterRPM) * 1.02, limiterRPM - 80)
+    local targetRPM = min(syncW * RPM * (self.downshiftBlipRPMRatio or 1.02), maxTargetRPM)
+    local targetW = targetRPM * RAD_RPM
+    self.blipTargetW = targetW
+
+    local duration = self.downshiftBlipDuration or 0.25
+    if self._blipArmed then
+        if d.state == 1 and ((self.shiftHoldEnd or 0) - (self.now or 0)) <= duration * 1.15 then
+            self._blipArmed = false
+            self.blipActive = true
+            self.blipTimer = 0
+        else
+            self.blipThrottle = 0
+            return
+        end
+    end
+
+    if h and h > 0 then
+        self.blipTimer = (self.blipTimer or 0) + h
+    end
+    local remRPM = (targetW - E.w) * RPM
+    if (self.blipTimer or 0) >= duration or remRPM <= 0 then
+        self:clearDownshiftBlip()
+        if d.shifting ~= 0 then
+            E.T = 0
+            E.mult = 0
+        end
+        return
+    end
+
+    local peakThr = self.downshiftBlipThrottle or 0.75
+    local taper = clamp(remRPM / 220, 0.20, 1.0)
+    local blipThr = clamp(peakThr * taper, 0, 1)
+    self.blipThrottle = blipThr
+    E.mult = 1
+    E.T = self._blipClutchMode and max(E.T or 0, blipThr) or blipThr
 end
 function Chassis:stalled()
     if self.physicalIdle and self.manualBox and not self.useClutchLerpInManual then return false end
@@ -1366,7 +1494,8 @@ function Chassis:postDrive(h)
     elseif st == 1 then
         E.mult = 0
         d.gear = d.req
-        if d.shifting ~= 0 and d.gear ~= 1 and (self.clutchPedal or 1) > 0.5 and d.wt and d.wt > 0 then
+        if d.shifting ~= 0 and d.gear ~= 1 and (self.clutchPedal or 1) > 0.5 and d.wt and d.wt > 0
+            and not (self.downshiftBlip and d.wt > E.w) then
             local minSync = self.ignitionRunning == false and 0 or (self.c[124] * RAD_RPM)
             local targetW = clamp(d.wt, minSync, self.c[126] * RAD_RPM)
             local syncRate = clamp((self.substepDt or 0.005) * 8, 0.015, 0.12)
@@ -1378,7 +1507,8 @@ function Chassis:postDrive(h)
         end
     elseif st == 2 then
         E.mult = self._vphysMode and 1 or 0.699999988079071
-        if d.shifting ~= 0 and d.gear ~= 1 and (self.clutchPedal or 1) > 0.5 and d.wt and d.wt > 0 then
+        if d.shifting ~= 0 and d.gear ~= 1 and (self.clutchPedal or 1) > 0.5 and d.wt and d.wt > 0
+            and not (self.downshiftBlip and d.wt > E.w) then
             local minSync = self.ignitionRunning == false and 0 or (self.c[124] * RAD_RPM)
             local targetW = clamp(d.wt, minSync, self.c[126] * RAD_RPM)
             local syncRate = clamp((self.substepDt or 0.005) * 12, 0.02, 0.15)
@@ -1390,7 +1520,10 @@ function Chassis:postDrive(h)
         end
         if d.shifting == 0 and not offCoupled and self:stalled() and d.gear ~= 1 then d.state = 0 end
         if d.gear ~= d.req and d.shifting == 0 then
+            local fromG = d.gear
             d.shifting = 1; d.last = E.w * RPM; d.state = 0
+            self._lastShiftReq = d.req
+            self:tryStartDownshiftBlip(fromG, d.req, false)
         end
     elseif st == 3 then
         if d.q > 0 and d.qAt == 0 then d.qAt = self.now end
@@ -1414,9 +1547,28 @@ function Chassis:postDrive(h)
         if g == d.req then
             d.shifting = 0
         else
+            local fromG = d.gear
             d.shifting = 1; d.last = E.w * RPM; d.state = 0
+            self._lastShiftReq = d.req
+            self:tryStartDownshiftBlip(fromG, d.req, false)
         end
     end
+    if d.shifting ~= 0 then
+        if self._lastShiftReq ~= d.req then
+            local prevReq = self._lastShiftReq or preGear
+            self._lastShiftReq = d.req
+            if self.downshiftBlip then
+                if (prevReq >= 2 and d.req >= 2 and d.req < prevReq) or (prevReq < 0 and d.req <= 0 and d.req > prevReq) then
+                    self:tryStartDownshiftBlip(prevReq, d.req, false)
+                elseif self._blipArmed or self.blipActive then
+                    self:clearDownshiftBlip()
+                end
+            end
+        end
+    else
+        self._lastShiftReq = nil
+    end
+    self:updateDownshiftBlip(h)
     if d.grind then
         E.mult = 0
         if self.now - d.grind >= GRIND then d.grind = nil end
@@ -1553,13 +1705,31 @@ function Chassis:torque()
     local v18
     local brakeFrac
     if useManifold then
-        local charge = E.lim and 0 or (E.mult * E.manifoldCharge)
+        local effCharge = E.manifoldCharge
+        if self.blipActive and (self.blipThrottle or 0) > 0 then
+            local blipThr = clamp(self.blipThrottle, 0, 1)
+            local thrExp = self.throttleResponseExp or 1.0
+            local a = (thrExp == 1.0) and blipThr or (blipThr ^ thrExp)
+            local blipLoad = a
+            local rpmScale = self.isDiesel and 0 or (self.throttleRPMScale or 0)
+            if a > 0 and rpmScale > 0 then
+                local r = clamp(rpm / max(1000, self.c[125] or 7000), 0.05, 1.0)
+                local s = rpmScale * r
+                blipLoad = (a * (1.0 + s)) / (a + s)
+            end
+            if blipLoad > effCharge then effCharge = blipLoad end
+        end
+        local charge = E.lim and 0 or (E.mult * effCharge)
         v18 = baseCurve * charge
         if self.isDiesel then
             local brakeFade = self.engineBrakeThrottleFade or 0.15
             brakeFrac = (E.lim or manualOverRev) and 1.0 or clamp(1.0 - thrRaw / brakeFade, 0, 1)
         else
             brakeFrac = (E.lim or manualOverRev) and 1.0 or clamp(E.manifoldVacuum or 0, 0, 1)
+            if self.blipActive and (self.blipThrottle or 0) > 0 and not E.lim and not manualOverRev then
+                local brakeFade = self.engineBrakeThrottleFade or 0.15
+                brakeFrac = min(brakeFrac, clamp(1.0 - self.blipThrottle / brakeFade, 0, 1))
+            end
         end
     else
         local thrExp = self.throttleResponseExp or 1.0
@@ -2432,6 +2602,14 @@ function Chassis:carryFrom(old)
     self._shiftPending = old._shiftPending == true
     self._prevDriveTq = old._prevDriveTq or 0
     self._shuntTqAvg = old._shuntTqAvg or 0
+    self._blipArmed = old._blipArmed == true
+    self.blipActive = old.blipActive == true
+    self.blipThrottle = old.blipThrottle or 0
+    self.blipTimer = old.blipTimer or 0
+    self.blipTargetW = old.blipTargetW or 0
+    self.blipTargetGear = old.blipTargetGear
+    self._blipClutchMode = old._blipClutchMode == true
+    self._lastShiftReq = old._lastShiftReq
     self._baseRpm = old._baseRpm or old.rpm
     self.stallTimer = old.stallTimer or 0
     self.stallGraceTimer = old.stallGraceTimer or 0
@@ -2546,6 +2724,26 @@ local function initializeVehiclePhysicsBridge(PhysicsApi)
         car.shiftOscFreq            = clamp(tonumber(engineCfg and engineCfg.ShiftOscillationFreq) or 6.0, 2.0, 15.0)
         car.shiftOscDamping         = clamp(tonumber(engineCfg and engineCfg.ShiftOscillationDamping) or 0.25, 0.08, 0.95)
         car.throttleShuntScale      = clamp(tonumber(engineCfg and engineCfg.ThrottleShuntScale) or 0.35, 0, 2.0)
+        car.downshiftBlip           = engineCfg and engineCfg.DownshiftBlip == true
+        local rawBlipMode           = string.lower(tostring((engineCfg and engineCfg.DownshiftBlipMode) or "both"))
+        if rawBlipMode ~= "both" and rawBlipMode ~= "auto" and rawBlipMode ~= "manual" then
+            rawBlipMode = "both"
+        end
+        car.downshiftBlipMode       = rawBlipMode
+        car.downshiftBlipThrottle   = clamp(tonumber(engineCfg and engineCfg.DownshiftBlipThrottle) or 0.75, 0.05, 1.0)
+        car.downshiftBlipDuration   = clamp(tonumber(engineCfg and engineCfg.DownshiftBlipDuration) or 0.25, 0.04, 0.60)
+        car.downshiftBlipRPMRatio   = clamp(tonumber(engineCfg and engineCfg.DownshiftBlipRPMRatio) or 1.02, 0.50, 1.30)
+        car.downshiftBlipMinRPMDelta = clamp(tonumber(engineCfg and engineCfg.DownshiftBlipMinRPMDelta) or 350, 0, 4000)
+        local cfgBlipMaxThr         = tonumber(engineCfg and engineCfg.DownshiftBlipMaxDriverThr)
+        car.downshiftBlipMaxDriverThr = clamp(cfgBlipMaxThr ~= nil and cfgBlipMaxThr or 1.0, 0.0, 1.0)
+        car._blipArmed              = false
+        car.blipActive              = false
+        car.blipThrottle            = 0
+        car.blipTimer               = 0
+        car.blipTargetW             = 0
+        car.blipTargetGear          = nil
+        car._blipClutchMode         = false
+        car._lastShiftReq           = nil
         car.drivelineOscW           = 0
         car.drivelineOscV           = 0
         car._prevShiftGear          = 2
@@ -3644,7 +3842,8 @@ local function initializeVehiclePhysicsBridge(PhysicsApi)
             gearName      = gName,
             clutch        = self.simClutch ~= nil and self.simClutch or (1.0 - (self.dt.clutch or 0)),
             shifting      = self.dt.shifting,
-            throttle      = (self.dt.shifting ~= 0) and 0 or (self.eng and self.eng.T or (self.drv and self.drv.thr or self.throttleOut)),
+            throttle      = (self.dt.shifting ~= 0) and (self.blipActive and (self.blipThrottle or 0) or 0) or (self.eng and self.eng.T or (self.drv and self.drv.thr or self.throttleOut)),
+            downshiftBlip = self.blipActive == true,
             brake         = self.drv and self.drv.brk or 0,
             frontDiffLocked = (self.frontDiffType == 2 and self.c[112] <= 0.999) or (self.frontDiffLocked == true) or (self.frontLockActive == true) or (self.allLockActive == true),
             rearDiffLocked  = (self.rearDiffType == 2 and self.c[112] >= 0.001) or (self.rearDiffLocked == true) or (self.rearLockActive == true) or (self.allLockActive == true),

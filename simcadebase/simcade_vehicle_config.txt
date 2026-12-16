@@ -32,17 +32,19 @@ NOTES:
     
     
     Changelog:
+        R8
+            Some fixes and throttle blip
         R7:
-         Bug fixes and Cam FOV settings
-         More counter-steer settings
+            Bug fixes and Cam FOV settings
+            More counter-steer settings
         R4:
-         New Boost settings, for when theres only the boosted specs available
-         Better climbing gear hold system
-         Better optimization overall up to 45% less, do contact me if something feels wrong or bugged though.
-         New Config Schema with better organization overall   
+            New Boost settings, for when theres only the boosted specs available
+            Better climbing gear hold system
+            Better optimization overall up to 45% less, do contact me if something feels wrong or bugged though.
+            New Config Schema with better organization overall   
         
         R3:
-         Initial public release, needs player testing, releases together with the Peugeot 106 S16 dupe
+            Initial public release, needs player testing, releases together with the Peugeot 106 S16 dupe
 ]]--
 
 local CONFIG = {}
@@ -366,6 +368,13 @@ CONFIG.ENGINE_CFG = {
     ShiftOscillationFreq          = 6.0,       -- Driveline torsional natural frequency in Hz (3.5-5.5 = street mounts, 5.5-9.0 = stiff race driveline)
     ShiftOscillationDamping       = 0.25,      -- Damping ratio (0.14-0.26 = 2-4 crisp race bounces, 0.35-0.55 = subtle single thud)
     ThrottleShuntScale            = 0.45,      -- Fraction of driveline oscillation excited by sharp on/off throttle stomps in gear (0 = shifts only)
+    DownshiftBlip                 = true,      -- Auto rev-match throttle blip on downshifts while clutch is open
+    DownshiftBlipMode             = "both",    -- Where auto-blip applies: "both" (auto & manual) | "auto" (automatic only) | "manual" (manual only)
+    DownshiftBlipThrottle         = 0.80,      -- Peak blip throttle opening (0.05..1.0; higher = snappier rev-up and louder bark)
+    DownshiftBlipDuration         = 0.25,      -- Max blip duration in seconds (0.04..0.60; ends early once target RPM is reached)
+    DownshiftBlipRPMRatio         = 1.02,      -- Target RPM multiplier vs. lower-gear sync RPM (1.0 = exact match, 1.02-1.10 = slight sport flare)
+    DownshiftBlipMinRPMDelta      = 350,       -- Minimum RPM jump required to trigger a blip (skips tiny low-speed/stop downshifts)
+    DownshiftBlipMaxDriverThr     = 1.0,       -- Max driver pedal throttle allowed to trigger auto-blip (0..1; 1.0 = always, e.g. 0.25 = coast/brake only)
     UphillGradeLogic              = true,      -- Hold lower gears on climbs when the next gear lacks wheel force to pull the slope
     UphillShiftMargin             = 1.20,      -- Required next-gear wheel-force / road-load ratio to allow an uphill upshift (1.0..2.5; higher holds gears longer)
     UphillRedlineHold             = "redline", -- Held climb gear at redline: "redline" (ride rev limiter) | "soft" (smooth ECU governor) | "upshift" (force shift at 97% redline)
@@ -1102,6 +1111,13 @@ CONFIG.SURFACE_PROFILES = {
         BaseMaterial = MAT_METAL, -- Inherit metal audio and marks
         Effects = { enabled = false },
         Grip = 0.35,
+        RollingResistance = 1.0,
+    },
+    aec3asphalt = {
+        IndexHints = { [111] = MAT_DIRT },
+        Properties = { "phx_rubbertire2" },        
+        BaseMaterial = MAT_CONCRETE,
+        Grip = 1,
         RollingResistance = 1.0,
     },
 }

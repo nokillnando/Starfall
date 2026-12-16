@@ -4,7 +4,7 @@
 SimcadePrediction = {}
 local P = SimcadePrediction
 -- Change the channel when the packet layout changes so older clients cannot replay it.
-local snapshotChannel = "Simcade_DriveSnapshot_v6"
+local snapshotChannel = "Simcade_DriveSnapshot_v7"
 local gears = {"gear", "req", "state", "want", "shifting", "clutch"}
 local function array(v, scale)
     return {[0] = v.x * scale, v.y * scale, v.z * scale}
@@ -87,6 +87,14 @@ if SERVER then
         if awaiting then net.writeInt(clamp(car._pendingShiftGear, -128, 127), 8) end
         net.writeUInt(clamp(floor((car._upDwell or 0) * 100 + 0.5), 0, 255), 8)
         net.writeUInt(clamp(floor((car._downDwell or 0) * 100 + 0.5), 0, 255), 8)
+        local blipCode = car.blipActive and 2 or (car._blipArmed and 1 or 0)
+        net.writeUInt(blipCode, 2)
+        if blipCode > 0 then
+            net.writeUInt(clamp(floor((car.blipTimer or 0) * 200 + 0.5), 0, 255), 8)
+            net.writeUInt(clamp(floor((car.blipThrottle or 0) * 255 + 0.5), 0, 255), 8)
+            net.writeInt(clamp(car.blipTargetGear or 1, -128, 127), 8)
+            net.writeBool(car._blipClutchMode == true)
+        end
         local wheels = car.wheels
         for i = 0, 3 do
             local g = ground[i]
@@ -250,6 +258,23 @@ function P.initClient(cfg)
         car._pendingShiftCooldown = nil
         car._upDwell = net.readUInt(8) * 0.01
         car._downDwell = net.readUInt(8) * 0.01
+        local blipCode = net.readUInt(2)
+        if blipCode > 0 then
+            car._blipArmed = blipCode == 1
+            car.blipActive = blipCode == 2
+            car.blipTimer = net.readUInt(8) * 0.005
+            car.blipThrottle = net.readUInt(8) / 255
+            car.blipTargetGear = net.readInt(8)
+            car._blipClutchMode = net.readBool()
+        else
+            car._blipArmed = false
+            car.blipActive = false
+            car.blipTimer = 0
+            car.blipThrottle = 0
+            car.blipTargetGear = nil
+            car._blipClutchMode = false
+        end
+        car._lastShiftReq = car.dt.shifting ~= 0 and car.dt.req or nil
         if SimcadeVehiclePhysics.T.clutch_dir[car.dt.state] == nil then
             car, frame, view, history = nil, nil, nil, {}
             return
@@ -329,7 +354,9 @@ function P.initClient(cfg)
                         end
                     end
                     if car.dt and car.dt.shifting ~= 0 then
-                        effectiveThrottle = 0
+                        effectiveThrottle = (car.blipActive and car.blipThrottle) or 0
+                    elseif car.blipActive and (car.blipThrottle or 0) > effectiveThrottle then
+                        effectiveThrottle = car.blipThrottle
                     end
                 end
                 local butterflyThrottle = effectiveThrottle
