@@ -1,0 +1,1156 @@
+--@name Modern Sports HUD
+--@author redfox
+--@shared
+
+-- =========================================================
+--  SERVER (Robust Rate-Limited Logic)
+-- =========================================================
+if SERVER then
+    wire.adjustInputs({
+        "Chassis", "EngineRPM", "GearboxGear", "Throttle", "Brake", "Clutch", "TurboPSI", "GearMode",
+        "Ignition", "EngineActive", "Lights", "Lightsa", "Active"
+    }, {
+        "Entity", "Number", "Number", "Number", "Number", "Number", "Number", "Number",
+        "Number", "Number", "Number", "Number", "Number"
+    })
+    
+    local engineMaxRpm = 8000
+    local TurboPsiMax = 25
+    
+    local UpdateRate = 33 -- Networking update frequency (Hz)
+    
+    local sendQueue = {}
+    local maxBytesPerSecond = 2048
+    local bytesUsed = {}
+    local lastSendTime = {}
+    local lastResetTime = timer.systime()
+
+    local activeWired = false
+    hook.add("input", "hud_active_detect", function(name, value)
+        if name == "Active" then
+            activeWired = true
+        end
+    end)
+
+    function hud_sendInputs(ply)
+        local currentTime = timer.systime()
+        if currentTime - lastResetTime >= 1 then
+            bytesUsed = {}
+            lastResetTime = currentTime
+        end
+        
+        bytesUsed[ply] = bytesUsed[ply] or 0
+
+        local now = timer.systime()
+        local minInterval = 1 / UpdateRate
+        if lastSendTime[ply] and now - lastSendTime[ply] < minInterval then
+            if not table.hasValue(sendQueue, ply) then
+                table.insert(sendQueue, ply)
+            end
+            return 0
+        end
+        
+        local messageSize = 48
+        if bytesUsed[ply] + messageSize > maxBytesPerSecond then
+            if not table.hasValue(sendQueue, ply) then
+                table.insert(sendQueue, ply)
+            end
+            return 0
+        end
+        
+        if net.getBytesLeft() < messageSize then
+            if not table.hasValue(sendQueue, ply) then
+                table.insert(sendQueue, ply)
+            end
+            return 0
+        end
+        
+        bytesUsed[ply] = bytesUsed[ply] + messageSize
+
+        if net.canWriteStream and not net.canWriteStream() then
+            if not table.hasValue(sendQueue, ply) then
+                table.insert(sendQueue, ply)
+            end
+            return 0
+        end
+
+        local availableBytes = (net.getBytesLeft and net.getBytesLeft()) or math.huge
+        if availableBytes < 256 then
+            if not table.hasValue(sendQueue, ply) then
+                table.insert(sendQueue, ply)
+            end
+            return 0
+        end
+
+        net.start("hud_sendInputs")
+        net.writeFloat(wire.ports.EngineRPM or 0)
+        net.writeFloat(engineMaxRpm)
+        net.writeFloat(isValid(wire.ports.Chassis) and wire.ports.Chassis:getVelocity():getLength() or 0)
+        net.writeFloat(wire.ports.Throttle or 0)
+        net.writeFloat(wire.ports.Brake or 0)
+        net.writeFloat(wire.ports.Clutch or 0)
+        net.writeFloat(wire.ports.TurboPSI or 0)
+        net.writeFloat(TurboPsiMax)
+        net.writeInt(wire.ports.GearboxGear or 0, 4)
+        net.writeInt(wire.ports.GearMode or 0, 4)
+        net.writeInt(wire.ports.Ignition or 0, 4)
+        net.writeInt(wire.ports.EngineActive or 0, 4)
+        net.writeInt(wire.ports.Lights or 0, 4)
+        net.writeInt(wire.ports.Lightsa or 0, 4)
+        local activeVal = 1
+        if activeWired then
+            activeVal = (wire.ports.Active or 0) > 0 and 1 or 0
+        end
+        net.writeInt(activeVal, 4)
+
+        net.send(ply, true)
+        lastSendTime[ply] = now
+        
+        return 1
+    end
+    
+    timer.create("hud_processQueue", 0.1, 0, function()
+        if #sendQueue > 0 then
+            local ply = table.remove(sendQueue, 1)
+            if isValid(ply) then
+                hud_sendInputs(ply)
+            end
+        end
+    end)
+    
+    net.receive("hud_requestInputs", function(len, ply)
+        hud_sendInputs(ply)
+    end)
+end
+
+-- =========================================================
+--  CLIENT (Modern Sports/Racing Digital Cockpit)
+-- =========================================================
+if CLIENT then
+    ----- Customizable Configuration -----
+    local AutoMode = false -- Set to true to force Auto Mode (P, R, N, D), or let it auto-detect via GearMode wire input if connected.
+    local MultipleReverseGears = false
+    local enableInterpolation = true
+    local playerScaleSpeed = true
+    local playerScaleFactor = 1.33
+
+    -- Dual/Single Mode Configuration Toggles
+    local UseSingleLightsInput = false -- Set to true to use a single Lights wire input (0=Off, 1=Low, 2=High) instead of separate Lights and Lightsa wires
+    -- Note: The 'Active' wire input is now fully automated. If disconnected, HUD is ON. If connected, it follows the wire signal (0=Off, 1=On).
+
+    -- Visual Style Options
+    local DrawBackgroundBacking = true  -- Toggles the solid glass backing behind the gauges
+    local DrawRedlineColor = true       -- Toggles colored redline highlighting (keeps everything tech-themed if false)
+    local InvertTachometerSweep = false -- Set to true to sweep CCW (right to left) on the RPM dial
+    local SwapGaugesSides = false       -- Set to true to move the main dial cluster and standalone elements to the left side of the screen
+    local SwapTurboSide = true          -- Set to true to place the boost gauge on the left side of the RPM dial (or left side of the screen if RPM is disabled)
+    local TurboDialAngle = 0            -- Angle offset (in degrees) to rotate the boost dial sweep
+    local RpmDialAngle = 0              -- Angle offset (in degrees) to rotate the RPM dial sweep
+
+
+    -- Pedal Input Inversion Toggles
+    local InvertThrottleInput = false
+    local InvertBrakeInput = false
+    local InvertClutchInput = false
+
+    -- Pedal Input Normalization Maxima
+    local MaxThrottleInput = 1.0
+    local MaxBrakeInput = 1.0
+    local MaxClutchInput = 1.0
+
+    -- Telemetry Debug Config
+    local ShowPedalTelemetryValues = false
+
+    -- Powerband Visual Style Configuration
+    local DrawPowerbandColor = true    -- Set to true to draw a colored powerband arc on the tachometer
+    local PowerbandStartPercent = 0.60  -- RPM percentage where the ideal powerband starts (Default: 0.60)
+    local PowerbandEndPercent = 0.85    -- RPM percentage where the ideal powerband ends (Default: 0.85)
+
+    -- What elements to draw: "rpm", "gear", "kph", "input", "turbopsi"
+    local drawOrder = {"rpm", "gear", "kph", "input", "turbopsi"}
+
+    -- Fonts (Customize family names here, e.g. "Roboto Mono", "Trebuchet MS", "HalfLife2", "Outfit")
+    local fontHUD = "Trebuchet MS"
+    local fontTech = "Roboto Mono"
+
+    -- Powerband & Shift configurations
+    local warningRPMPercent = 0.70 -- Start of orange warning zone (e.g. 0.70 = 70% of Max RPM)
+    local redlineRPMPercent = 0.85 -- Start of redline warning zone (e.g. 0.85 = 85% of Max RPM)
+    local shiftRPMPercent   = 0.92 -- percentage of Max RPM to flash shift warning
+    
+    -- Design Palette (Harmonious Modern Theme)
+    local colorTheme = {
+        bgMain = Color(10, 12, 16, 180),        -- Premium dark glass base
+        bgOutline = Color(255, 255, 255, 15),   -- Sleek outline/border
+        textPrimary = Color(255, 255, 255, 240),-- Clean white
+        textSecondary = Color(160, 170, 190, 180),-- Cool slate grey
+        accentNormal = Color(0, 240, 255, 255),  -- Modern Tech Cyan (lower RPMs)
+        accentWarning = Color(255, 200, 0, 255), -- Sport Yellow/Orange (mid-high RPMs)
+        accentAlert = Color(155, 30, 70, 255),   -- Racing Red (redline & alerts)
+        segmentAlert = Color(255,30,70,255),
+        clutch = Color(80, 120, 255, 255),
+        brake = Color(255, 70, 70, 255),
+        throttle = Color(50, 220, 120, 255),
+        dimmed = Color(40, 45, 55, 120),
+
+        -- Cached Static Colors (to prevent GC overhead inside drawHUD)
+        batteryActive = Color(255, 50, 50, 255),
+        batteryInactive = Color(60, 20, 20, 80),
+        engineActive = Color(255, 170, 0, 255),
+        engineInactive = Color(60, 45, 10, 80),
+        batterySymbolInactive = Color(40, 45, 55, 120),
+        tickInactive = Color(70, 75, 85, 120),
+        numInactive = Color(80, 90, 105, 180),
+
+        -- Headlights and Handbrake Custom Colors
+        handbrakeActive = Color(255, 50, 50, 255),
+        handbrakeInactive = Color(60, 20, 20, 80),
+        lowBeamActive = Color(50, 220, 120, 255),
+        highBeamActive = Color(50, 120, 255, 255),
+        lightsInactive = Color(60, 65, 75, 80),
+
+        -- Powerband Highlights
+        powerbandArc = Color(20, 170, 100, 255),   -- Color of the powerband arc (Green)
+        powerbandSegment = Color(50, 220, 120, 255),
+        powerbandTick = Color(20, 170, 100, 255),  -- Color of powerband ticks and numbers (Bright Green)
+        powerbandArcDimmed = Color(10, 60, 30, 255), -- Dimmed green powerband arc (Dark Green)
+        powerbandTickDimmed = Color(12, 70, 35, 255), -- Dimmed green powerband ticks/digits (Dark Green)
+        accentWarningDimmed = Color(90, 70, 0, 255),  -- Dimmed warning ticks/digits (Dark Orange)
+        accentAlertDimmed = Color(90, 10, 20, 255)    -- Dimmed redline ticks/digits (Dark Red)
+    }
+    
+    local RefreshInterval = 25
+    local LastRequest = 0
+    local s_smoothrpm = 0
+    local s_smoothturbo = 0
+    
+    local data = {
+        time = timer.systime(), rpm = 0, rpmMax = 8000, speed = 0, gear = 0,
+        throttle = 0, brake = 0, clutch = 0, turbopsi = 0, maxturbopsi = 25,
+        gearmode = 0, ignition = 0, engineActive = 0, lights = 0, lightsa = 0, active = 1
+    }
+    local prevdata = table.copy(data)
+    
+    local cos, sin, rad, clamp, round, floor, abs = math.cos, math.sin, math.rad, math.clamp, math.round, math.floor, math.abs
+    
+    local units = { ["kph"] = 3600 * 0.0000254, ["mph"] = 3600 / 63360 }
+    local speedLabels = { ["kph"] = "KM/H", ["mph"] = "MPH" }
+
+    function unitsTo(u, t)
+        local converted = (u * 0.75) * (units[t] or 0)
+        if playerScaleSpeed then
+            converted = converted * playerScaleFactor
+        end
+        return converted
+    end
+    
+    -- Safe Font Creation Helper with automatic standard GMod fallbacks
+    local function safeCreateFont(family, size, weight, antialiased, italic, additive, shadow, outline, blursize)
+        local ok, result = pcall(render.createFont, family, size, weight, antialiased, italic, additive, shadow, outline, blursize)
+        if ok then
+            return result
+        else
+            if size >= 50 then
+                return "DermaLarge"
+            elseif size >= 30 then
+                return "CloseCaption_Bold"
+            elseif size >= 18 then
+                return "Trebuchet24"
+            else
+                return "DermaDefault"
+            end
+        end
+    end
+
+    -- CREATE FONTS EXACTLY ONCE AT FILE SCOPE (Avoids max font limits on reload)
+    local fonts = {
+        mainSpeed = safeCreateFont(fontHUD, 82, 800, true),
+        speedUnit = safeCreateFont(fontHUD, 20, 700, true),
+        gearNum = safeCreateFont(fontTech, 96, 800, true),
+        gearLabel = safeCreateFont(fontHUD, 16, 600, true),
+        rpmDigits = safeCreateFont(fontTech, 20, 600, true),
+        smallLabels = safeCreateFont(fontHUD, 14, 600, true),
+        turboText = safeCreateFont(fontTech, 24, 700, true),
+        standaloneSpeed = safeCreateFont(fontTech, 55, 800, true),
+        standaloneGear = safeCreateFont(fontHUD, 50, 1000, true),
+        pedalLabel = safeCreateFont(fontHUD, 13, 800, true),
+    }
+
+    local materials = {
+        ticks = material.create("UnlitGeneric"),
+    }
+    materials.ticks:setTexture("$basetexture", "vgui/white")
+
+    local W, H, scale = 0, 0, 1
+    local scaleVec = Vector(1, 1, 1)
+    local standaloneGearSize = Vector(80, 80)
+    local standaloneSpeedSize = Vector(160, 80)
+    local intdata = {}
+    local lastW, lastH = 0, 0
+
+    render.createRenderTarget("modern_hud_bg", 512, 512)
+    local rtW_cached, rtH_cached = 512, 512
+    local needsRTRender = true
+    local rtHasRendered = false
+    local lastRpmMax = 0
+    local lastMaxTurbo = 0
+
+    function setupHUD()
+        local rW, rH = render.getGameResolution()
+        if not rH or rH == 0 then rH = 1080 end
+        if rW ~= lastW or rH ~= lastH then
+            lastW = rW
+            lastH = rH
+            W, H = rW, rH
+            scale = H / 1080
+            scaleVec:set(Vector(scale, scale, 1))
+            needsRTRender = true
+        end
+    end
+
+    local function triggerRTRender()
+        hook.add("renderoffscreen", "modern_hud_draw_bg", function()
+            render.selectRenderTarget("modern_hud_bg")
+            render.disableScissorRect()
+            render.clear(Color(0, 0, 0, 0), true)
+            
+            local rtW, rtH = render.getResolution()
+            if rtW and rtW > 0 then
+                rtW_cached = rtW
+                rtH_cached = rtH
+            end
+            
+            local rpmCx = 175
+            local rpmCy = 200
+            local mainRadius = 170
+            
+            local turboCx = 430
+            local turboCy = 200
+            local turboRadius = 80
+            
+            -- 1. DRAW RPM GAUGE STATIC ELEMENTS
+            -- Glass backing
+            if DrawBackgroundBacking then
+                render.setColor(colorTheme.bgMain)
+                render.drawFilledCircle(rpmCx, rpmCy, mainRadius)
+                render.setColor(colorTheme.bgOutline)
+                render.drawCircle(rpmCx, rpmCy, mainRadius)
+                render.drawCircle(rpmCx, rpmCy, mainRadius - 4)
+            end
+
+            -- Inactive Segments RPM Track
+            local startAng = (InvertTachometerSweep and 405 or 135) + RpmDialAngle
+            local endAng = (InvertTachometerSweep and 135 or 405) + RpmDialAngle
+            local totalRange = endAng - startAng
+            local arcInnerRadius = mainRadius - 12
+            local arcOuterRadius = mainRadius - 6
+            local totalSegments = 40
+            
+            drawSegmentedArc(rpmCx, rpmCy, arcInnerRadius, arcOuterRadius, startAng, endAng, totalSegments, 0) -- 0 active, all dimmed!
+
+            -- Redline outer arc trace
+            if DrawRedlineColor then
+                local redlineStartAng = startAng + (redlineRPMPercent * totalRange)
+                drawArc(rpmCx, rpmCy, arcOuterRadius, arcOuterRadius + 2, redlineStartAng, endAng, 2, colorTheme.accentAlertDimmed)
+            end
+
+            -- Powerband outer arc trace
+            if DrawPowerbandColor then
+                local powerbandStartAng = startAng + (PowerbandStartPercent * totalRange)
+                local powerbandEndAng = startAng + (PowerbandEndPercent * totalRange)
+                drawArc(rpmCx, rpmCy, arcOuterRadius, arcOuterRadius + 2, powerbandStartAng, powerbandEndAng, 2, colorTheme.powerbandArcDimmed)
+            end
+
+            -- Static Tick Marks & Numbers (Three-tiered ticks)
+            local tickOuterRadius = mainRadius - 15
+            local numberRadius = mainRadius - 38
+            
+            for val = 0, lastRpmMax, 100 do
+                local valPct = val / lastRpmMax
+                local valAng = startAng + valPct * totalRange
+                local radAng = rad(valAng)
+                local cosA, sinA = cos(radAng), sin(radAng)
+                
+                local tickLen = 5
+                local tickWidth = 1.0
+                local drawText = false
+                
+                local isRed = DrawRedlineColor and (val >= (lastRpmMax * redlineRPMPercent))
+                local isPowerband = DrawPowerbandColor and (val >= (lastRpmMax * PowerbandStartPercent) and val <= (lastRpmMax * PowerbandEndPercent))
+                local isWarning = DrawRedlineColor and (val >= (lastRpmMax * warningRPMPercent))
+                
+                if val % 1000 == 0 then
+                    tickLen = 15
+                    tickWidth = 3.0
+                    drawText = true
+                elseif val % 500 == 0 then
+                    tickLen = 9
+                    tickWidth = 2.0
+                end
+                
+                -- Draw inactive/default tick
+                local tickColor = colorTheme.tickInactive
+                if isRed then
+                    tickColor = colorTheme.accentAlertDimmed
+                elseif isPowerband then
+                    tickColor = colorTheme.powerbandTickDimmed
+                elseif isWarning then
+                    tickColor = colorTheme.accentWarningDimmed
+                end
+                
+                render.setColor(tickColor)
+                render.setMaterial(materials.ticks)
+                local tickCenterR = tickOuterRadius - tickLen/2
+                render.drawTexturedRectRotated(rpmCx + cosA * tickCenterR, rpmCy + sinA * tickCenterR, tickLen, tickWidth, valAng)
+
+                -- Draw inactive number
+                if drawText then
+                    local numColor = colorTheme.numInactive
+                    if isRed then
+                        numColor = colorTheme.accentAlertDimmed
+                    elseif isPowerband then
+                        numColor = colorTheme.powerbandTickDimmed
+                    elseif isWarning then
+                        numColor = colorTheme.accentWarningDimmed
+                    end
+                    render.setColor(numColor)
+                    render.setFont(fonts.rpmDigits)
+                    render.drawSimpleText(rpmCx + cosA * numberRadius, rpmCy + sinA * numberRadius, tostring(floor(val / 1000)), 1, 1)
+                end
+            end
+            
+            -- Static "GEAR" label
+            render.setFont(fonts.gearLabel)
+            render.setColor(colorTheme.textSecondary)
+            render.drawSimpleText(rpmCx, rpmCy - 80, "GEAR", 1, 1)
+
+            -- 2. DRAW TURBO GAUGE STATIC ELEMENTS
+            -- Glass backing
+            if DrawBackgroundBacking then
+                render.setColor(colorTheme.bgMain)
+                render.drawFilledCircle(turboCx, turboCy, turboRadius)
+                render.setColor(colorTheme.bgOutline)
+                render.drawCircle(turboCx, turboCy, turboRadius)
+            end
+            
+            local tStart = 150 + TurboDialAngle
+            local tEnd = 390 + TurboDialAngle
+            drawSegmentedArc(turboCx, turboCy, turboRadius - 12, turboRadius - 5, tStart, tEnd, 20, 0) -- 0 active, all dimmed!
+
+            -- Static Ticks & Labels for Turbo Gauge
+            local turboTotalRange = tEnd - tStart
+            for i = 0, 4 do
+                if i % 2 == 0 then
+                    local pct = i / 4
+                    local valAng = tStart + pct * turboTotalRange
+                    local radAng = rad(valAng)
+                    local cosA, sinA = cos(radAng), sin(radAng)
+                    
+                    local tickLen = 6
+                    local tickWidth = 1.5
+                    local drawText = false
+                    local textStr = ""
+                    
+                    if i == 0 then
+                        tickLen = 10
+                        tickWidth = 2.5
+                        drawText = true
+                        textStr = "0"
+                    elseif i == 4 then
+                        tickLen = 10
+                        tickWidth = 2.5
+                        drawText = true
+                        textStr = "+"
+                    elseif i == 2 then
+                        tickLen = 8
+                        tickWidth = 2.0
+                    end
+                    
+                    render.setColor(colorTheme.tickInactive)
+                    render.setMaterial(materials.ticks)
+                    local tickCenterR = (turboRadius - 12) - tickLen/2
+                    render.drawTexturedRectRotated(turboCx + cosA * tickCenterR, turboCy + sinA * tickCenterR, tickLen, tickWidth, valAng)
+                    
+                    if drawText then
+                        render.setColor(colorTheme.numInactive)
+                        render.setFont(fonts.smallLabels)
+                        render.drawSimpleText(turboCx + cosA * (turboRadius - 26), turboCy + sinA * (turboRadius - 26), textStr, 1, 1)
+                    end
+                end
+            end
+
+            render.setFont(fonts.smallLabels)
+            render.setColor(colorTheme.textSecondary)
+            render.drawSimpleText(turboCx, turboCy + 20, "BOOST PSI", 1, 1)
+
+            render.selectRenderTarget()
+            rtHasRendered = true
+            hook.remove("renderoffscreen", "modern_hud_draw_bg")
+        end)
+    end
+    
+    net.receive("hud_sendInputs", function()
+        prevdata = table.copy(data)
+        data.time = timer.systime()
+        data.rpm = net.readFloat()
+        data.rpmMax = net.readFloat()
+        data.speed = net.readFloat()
+        data.throttle = net.readFloat()
+        data.brake = net.readFloat()
+        data.clutch = net.readFloat()
+        data.turbopsi = net.readFloat()
+        data.maxturbopsi = net.readFloat()
+        data.gear = net.readInt(4)
+        data.gearmode = net.readInt(4)
+        data.ignition = net.readInt(4)
+        data.engineActive = net.readInt(4)
+        data.lights = net.readInt(4)
+        data.lightsa = net.readInt(4)
+        data.active = net.readInt(4)
+    end)
+    
+    function requestData()
+        if (LastRequest + RefreshInterval/1000) < timer.systime() then
+            LastRequest = timer.systime()
+            net.start("hud_requestInputs")
+            net.send(nil, true)
+        end
+    end
+
+    -- Vector Arc drawing helper
+    function drawArc(cx, cy, r_inner, r_outer, start_angle, end_angle, step_angle, color)
+        render.setMaterial(materials.ticks) -- Set material to draw solid color cleanly
+        render.setColor(color)
+        local steps = math.max(1, math.ceil(abs(end_angle - start_angle) / step_angle))
+        local step = (end_angle - start_angle) / steps
+        for i = 0, steps - 1 do
+            local a1 = rad(start_angle + i * step)
+            local a2 = rad(start_angle + (i + 1) * step)
+            local c1, s1 = cos(a1), sin(a1)
+            local c2, s2 = cos(a2), sin(a2)
+            
+            local poly = {
+                { x = cx + c1 * r_inner, y = cy + s1 * r_inner },
+                { x = cx + c1 * r_outer, y = cy + s1 * r_outer },
+                { x = cx + c2 * r_outer, y = cy + s2 * r_outer },
+                { x = cx + c2 * r_inner, y = cy + s2 * r_inner }
+            }
+            render.drawPoly(poly)
+        end
+    end
+
+    -- Draw modern segmented gauge line with per-segment color reactiveness
+    function drawSegmentedArc(cx, cy, r_inner, r_outer, start_angle, end_angle, total_segments, active_segments)
+        local gap = 1.5 -- degrees between segments
+        local range = end_angle - start_angle
+        local dir = (range < 0) and -1 or 1
+        
+        for i = 0, total_segments - 1 do
+            local s_start = start_angle + (i / total_segments) * range + (gap / 2) * dir
+            local s_end = start_angle + ((i + 1) / total_segments) * range - (gap / 2) * dir
+            local is_active = i < active_segments
+            
+            local color = colorTheme.dimmed
+            if is_active then
+                local ratio = i / total_segments
+                if DrawRedlineColor and ratio >= redlineRPMPercent then
+                    color = colorTheme.segmentAlert
+                elseif DrawPowerbandColor and ratio >= PowerbandStartPercent and ratio <= PowerbandEndPercent then
+                    color = colorTheme.powerbandSegment
+                elseif DrawRedlineColor and ratio >= warningRPMPercent then
+                    color = colorTheme.accentWarning
+                else
+                    color = colorTheme.accentNormal
+                end
+            end
+            local seg_w = abs(s_end - s_start)
+            drawArc(cx, cy, r_inner, r_outer, s_start, s_end, seg_w, color)
+        end
+    end
+
+    -- Draw modern active segmented gauge line (grows on top of pre-rendered RT dial)
+    function drawActiveSegmentedArc(cx, cy, r_inner, r_outer, start_angle, end_angle, total_segments, active_segments)
+        if active_segments <= 0 then return end
+        local gap = 1.5 -- degrees between segments
+        local range = end_angle - start_angle
+        local dir = (range < 0) and -1 or 1
+        
+        for i = 0, active_segments - 1 do
+            local s_start = start_angle + (i / total_segments) * range + (gap / 2) * dir
+            local s_end = start_angle + ((i + 1) / total_segments) * range - (gap / 2) * dir
+            
+            local color = colorTheme.accentNormal
+            local ratio = i / total_segments
+            if DrawRedlineColor and ratio >= redlineRPMPercent then
+                color = colorTheme.segmentAlert
+            elseif DrawPowerbandColor and ratio >= PowerbandStartPercent and ratio <= PowerbandEndPercent then
+                color = colorTheme.powerbandSegment
+            elseif DrawRedlineColor and ratio >= warningRPMPercent then
+                color = colorTheme.accentWarning
+            end
+            local seg_w = abs(s_end - s_start)
+            drawArc(cx, cy, r_inner, r_outer, s_start, s_end, seg_w, color)
+        end
+    end
+
+    -- Draw Battery Symbol (Premium Outline Design)
+    function drawBatteryIcon(x, y, w, h, active)
+        local col = active and colorTheme.batteryActive or colorTheme.batteryInactive
+        render.setMaterial(materials.ticks)
+        render.setColor(col)
+        local t = 2
+        
+        -- Body Outline
+        render.drawRect(x - w/2, y - h/2 + 2, w, t) -- top
+        render.drawRect(x - w/2, y + h/2 - t, w, t) -- bottom
+        render.drawRect(x - w/2, y - h/2 + 2 + t, t, h - 2 - 2 * t) -- left
+        render.drawRect(x + w/2 - t, y - h/2 + 2 + t, t, h - 2 - 2 * t) -- right
+        
+        -- Terminals (Solid caps)
+        render.drawRect(x - w/2 + 3, y - h/2, 5, 2)
+        render.drawRect(x + w/2 - 8, y - h/2, 5, 2)
+        
+        -- Symbol labels inside (+ / -)
+        render.setColor(active and colorTheme.textPrimary or colorTheme.batterySymbolInactive)
+        render.drawRect(x - w/4 - 1, y, 3, 1)
+        render.drawRect(x - w/4, y - 1, 1, 3)
+        render.drawRect(x + w/4 - 1, y, 3, 1)
+    end
+
+    -- Draw Check Engine Symbol (Premium Widescreen Outline Design)
+    function drawEngineIcon(x, y, w, h, active)
+        local col = active and colorTheme.engineActive or colorTheme.engineInactive
+        render.setMaterial(materials.ticks)
+        render.setColor(col)
+        local t = 2
+        
+        -- Correct the aspect ratio dynamically so it stays horizontal and clean
+        local eh = w * 0.6
+        local ey = y + (h - eh) / 2
+        
+        -- Center main body block outline
+        render.drawRect(x - w*0.35, ey - eh*0.2, w*0.7, t) -- top
+        render.drawRect(x - w*0.35, ey + eh*0.4, w*0.7, t) -- bottom
+        render.drawRect(x - w*0.35, ey - eh*0.2, t, eh*0.6) -- left
+        render.drawRect(x + w*0.35 - t, ey - eh*0.2, t, eh*0.6) -- right
+        
+        -- Left pulley cap (alternator/belt block)
+        render.drawRect(x - w*0.5, ey - eh*0.1, w*0.15, eh*0.4)
+        
+        -- Top loop (Airbox inlet manifold)
+        render.drawRect(x - w*0.15, ey - eh*0.5, w*0.3, t) -- top cap
+        render.drawRect(x - w*0.05, ey - eh*0.5 + t, t, eh*0.3) -- loop pipe
+        
+        -- Right snout (exhaust/transmission extension)
+        render.drawRect(x + w*0.35, ey - eh*0.05, w*0.15, eh*0.35)
+    end
+
+    -- Draw Handbrake Symbol (Clean Circular Design)
+    function drawHandbrakeIcon(x, y, r, active)
+        local col = active and colorTheme.handbrakeActive or colorTheme.handbrakeInactive
+        render.setMaterial(materials.ticks)
+        render.setColor(col)
+        render.drawCircle(x, y, r)
+        render.drawRect(x - 1, y - r * 0.5, 2, r * 0.6)
+        render.drawRect(x - 1, y + r * 0.3, 2, 2)
+    end
+
+    -- Draw Lights Symbol (Clean Left-Facing Design)
+    function drawLightsIcon(x, y, lightsOn, highBeamsOn)
+        local active = lightsOn == 1 or highBeamsOn == 1
+        local isHigh = highBeamsOn == 1
+        local col = active and (isHigh and colorTheme.highBeamActive or colorTheme.lowBeamActive) or colorTheme.lightsInactive
+        
+        render.setMaterial(materials.ticks)
+        render.setColor(col)
+        
+        local bulbPoly = {
+            { x = x + 10, y = y - 11 },
+            { x = x, y = y - 11 },
+            { x = x - 9, y = y - 5 },
+            { x = x - 9, y = y + 5 },
+            { x = x, y = y + 11 },
+            { x = x + 10, y = y + 11 }
+        }
+        render.drawPoly(bulbPoly)
+        render.drawPoly({
+            { x = x + 10, y = y + 11 },
+            { x = x, y = y + 11 },
+            { x = x - 9, y = y + 5 },
+            { x = x - 9, y = y - 5 },
+            { x = x, y = y - 11 },
+            { x = x + 10, y = y - 11 }
+        })
+        
+        if isHigh then
+            render.drawRect(x - 24, y - 8, 11, 3)
+            render.drawRect(x - 27, y - 1.5, 14, 3)
+            render.drawRect(x - 24, y + 5, 11, 3)
+        else
+            render.drawTexturedRectRotated(x - 18, y - 9, 12, 3, -25)
+            render.drawTexturedRectRotated(x - 21, y - 1.5, 12, 3, -25)
+            render.drawTexturedRectRotated(x - 18, y + 6, 12, 3, -25)
+        end
+    end
+
+    -- Standalone Gear Box
+    function drawStandaloneGear(px, py, gear, gearmode, isWarningActive, rpmPct)
+        local size = standaloneGearSize
+        render.setMaterial(materials.ticks)
+        render.setColor(colorTheme.bgMain)
+        render.drawRoundedBox(12, px - size.x/2, py - size.y/2, size.x, size.y)
+        render.setColor(colorTheme.bgOutline)
+        render.drawCircle(px, py, size.x/2)
+
+        local gearText = ""
+        local isAuto = AutoMode or (gearmode > 0)
+        if isAuto then
+            if gearmode == 0 then gearText = "P"
+            elseif gearmode == 1 then gearText = MultipleReverseGears and gear < 0 and "R" .. tostring(abs(gear)) or "R"
+            elseif gearmode == 2 then gearText = "N"
+            elseif gearmode == 3 then local g = (gear > 0) and tostring(floor(gear)) or ""; gearText = "D" .. g
+            else 
+                local modes = { [4] = "S", [5] = "E", [6] = "M" }
+                local modeName = modes[gearmode] or tostring(floor(gearmode - 3))
+                local g = (gear > 0) and tostring(floor(gear)) or ""
+                gearText = modeName .. g
+            end
+        else
+            if gear == 0 then gearText = "N"
+            elseif gear < 0 then gearText = MultipleReverseGears and "R" .. tostring(abs(floor(gear))) or "R"
+            else gearText = tostring(floor(gear)) end
+        end
+
+        local isShiftFlashing = rpmPct and rpmPct > shiftRPMPercent and (floor(timer.systime() * 10) % 2 == 0)
+        render.setFont(fonts.standaloneGear)
+        if isShiftFlashing then
+            render.setColor(colorTheme.accentAlert)
+        elseif isWarningActive and (not rpmPct or rpmPct <= shiftRPMPercent) then
+            render.setColor(colorTheme.accentWarning)
+        else
+            render.setColor(colorTheme.textPrimary)
+        end
+        render.drawSimpleText(px, py, gearText, 1, 1)
+    end
+
+    -- Standalone Speed Box
+    function drawStandaloneSpeed(px, py, speed, units_key)
+        local size = standaloneSpeedSize
+        render.setMaterial(materials.ticks)
+        render.setColor(colorTheme.bgMain)
+        render.drawRoundedBox(12, px - size.x/2, py - size.y/2, size.x, size.y)
+        render.setColor(colorTheme.bgOutline)
+        render.drawCircle(px, py, size.y/2)
+
+        render.setFont(fonts.standaloneSpeed)
+        render.setColor(colorTheme.textPrimary)
+        render.drawSimpleText(px, py - 8, string.format("%03d", clamp(unitsTo(speed, units_key), 0, 999)), 1, 1)
+        
+        render.setFont(fonts.smallLabels)
+        render.setColor(colorTheme.accentNormal)
+        render.drawSimpleText(px, py + 22, speedLabels[units_key], 1, 1)
+    end
+
+    -- Minimalist Input Bars
+    function drawInputBox(px, py, throttle, brake, clutch)
+        local inputW = 240
+        local inputH = 8
+        local inputX = px - inputW / 2
+        local inputY = py
+
+        -- Background rails
+        render.setMaterial(materials.ticks)
+        render.setColor(colorTheme.bgMain)
+        render.drawRoundedBox(4, inputX, inputY, inputW, inputH)
+        render.drawRoundedBox(4, inputX, inputY + 14, inputW, inputH)
+        render.drawRoundedBox(4, inputX, inputY + 28, inputW, inputH)
+
+        -- Active Fillings
+        local tNorm = clamp(throttle, 0, 1)
+        local bNorm = clamp(brake, 0, 1)
+        local cNorm = clamp(clutch, 0, 1)
+
+        render.setColor(colorTheme.throttle)
+        render.drawRoundedBox(4, inputX, inputY, inputW * tNorm, inputH)
+        render.setColor(colorTheme.brake)
+        render.drawRoundedBox(4, inputX, inputY + 14, inputW * bNorm, inputH)
+        render.setColor(colorTheme.clutch)
+        render.drawRoundedBox(4, inputX, inputY + 28, inputW * cNorm, inputH)
+
+        -- Mini labels for pedals
+        render.setFont(fonts.pedalLabel)
+        render.setColor(colorTheme.textSecondary)
+        render.drawSimpleText(inputX - 35, inputY + 4, "THR", 0, 1)
+        render.drawSimpleText(inputX - 35, inputY + 18, "BRK", 0, 1)
+        render.drawSimpleText(inputX - 35, inputY + 32, "CLT", 0, 1)
+    end
+
+    function drawHUD()
+        setupHUD()
+
+        local d = enableInterpolation and interpolatedData(prevdata, data) or data
+        
+        -- Active wire input check to toggle visibility (automatically follows 'Active' wire if connected)
+        if (d.active or 0) <= 0 then return end
+
+        s_smoothrpm = clamp(s_smoothrpm + (d.rpm - s_smoothrpm) * 0.2, 0, data.rpmMax)
+        s_smoothturbo = clamp(s_smoothturbo + (d.turbopsi - s_smoothturbo) * 0.2, -15, data.maxturbopsi)
+
+        if lastRpmMax ~= data.rpmMax or lastMaxTurbo ~= data.maxturbopsi or
+           lastDrawBackgroundBacking ~= DrawBackgroundBacking or lastDrawRedlineColor ~= DrawRedlineColor or
+           lastInvertTachometerSweep ~= InvertTachometerSweep or lastSwapGaugesSides ~= SwapGaugesSides or
+           lastSwapTurboSide ~= SwapTurboSide or lastTurboDialAngle ~= TurboDialAngle or
+           lastRpmDialAngle ~= RpmDialAngle then
+            
+            lastRpmMax = data.rpmMax
+            lastMaxTurbo = data.maxturbopsi
+            lastDrawBackgroundBacking = DrawBackgroundBacking
+            lastDrawRedlineColor = DrawRedlineColor
+            lastInvertTachometerSweep = InvertTachometerSweep
+            lastSwapGaugesSides = SwapGaugesSides
+            lastSwapTurboSide = SwapTurboSide
+            lastTurboDialAngle = TurboDialAngle
+            lastRpmDialAngle = RpmDialAngle
+            needsRTRender = true
+        end
+
+        if needsRTRender then
+            needsRTRender = false
+            triggerRTRender()
+        end
+
+        -- Apply scaling matrix stack
+        local mat = Matrix()
+        mat:scale(scaleVec)
+        render.pushMatrix(mat)
+
+        local nativeW = W / scale
+        local nativeH = H / scale
+
+        -- Reset material initially
+        render.setMaterial(materials.ticks)
+
+        -- Main RPM layout parameters
+        local mainRadius = 170
+        local centerX = SwapGaugesSides and (mainRadius + 50) or (nativeW - mainRadius - 50)
+        local centerY = nativeH - mainRadius - 50
+
+        -- Helper tables to verify enabled components
+        local hasRPM = table.hasValue(drawOrder, "rpm")
+        local hasGear = table.hasValue(drawOrder, "gear")
+        local hasKPH = table.hasValue(drawOrder, "kph")
+        local hasMPH = table.hasValue(drawOrder, "mph")
+        local speedUnitType = hasMPH and "mph" or "kph"
+        local hasSpeed = hasKPH or hasMPH
+        local hasInput = table.hasValue(drawOrder, "input")
+        local hasTurbo = table.hasValue(drawOrder, "turbopsi")
+
+        local pct = s_smoothrpm / data.rpmMax
+
+        -- Engine/Battery/Handbrake/Headlights Warning States:
+        local isEngineRunning = d.engineActive == 1
+        local isCranking = d.ignition == 2
+        
+        local batteryLightActive = ((d.ignition == 1 or d.ignition == 2) and not isEngineRunning) or (d.ignition == 0 and d.rpm > 100)
+        local engineLightActive = (d.ignition == 2 and not isEngineRunning) or (d.ignition == 0 and d.rpm > 100)
+        local handbrakeActive = (d.brake > 0.9 and unitsTo(d.speed, speedUnitType) < 5) or (d.ignition > 0 and not isEngineRunning)
+        local warningActive = (pct > warningRPMPercent) or (d.ignition > 0 and not isEngineRunning)
+        local shifterWarning = (pct > warningRPMPercent) and isEngineRunning
+
+        local lightsOn = d.lights
+        local highBeamsOn = d.lightsa
+        if UseSingleLightsInput then
+            lightsOn = (d.lights == 1 or d.lights == 2) and 1 or 0
+            highBeamsOn = (d.lights == 2) and 1 or 0
+        end
+
+        -- 1. Draw RPM Gauge (and its nested elements if enabled)
+        if hasRPM then
+            -- Draw Pre-rendered Static Dial Background from RT
+            if rtHasRendered then
+                render.setRenderTargetTexture("modern_hud_bg")
+                render.setColor(colorTheme.white or Color(255, 255, 255, 255))
+                render.drawTexturedRectUV(centerX - mainRadius, centerY - mainRadius, mainRadius * 2, mainRadius * 2, 5 / rtW_cached, 30 / rtH_cached, 345 / rtW_cached, 370 / rtH_cached)
+                render.setMaterial(materials.ticks)
+            end
+
+            -- Sweep direction based on configuration
+            local startAng = (InvertTachometerSweep and 405 or 135) + RpmDialAngle
+            local endAng = (InvertTachometerSweep and 135 or 405) + RpmDialAngle
+            local totalRange = endAng - startAng
+            
+            -- Concentric Layout Radii (preventing tick & arc overlap):
+            local arcInnerRadius = mainRadius - 12
+            local arcOuterRadius = mainRadius - 6
+            
+            local tickOuterRadius = mainRadius - 15
+            local numberRadius = mainRadius - 38
+            
+            -- RPM Segment configurations
+            local totalSegments = 40
+            local activeSegments = floor(pct * totalSegments)
+            
+            -- Draw Active Segmented RPM Arc on top
+            drawActiveSegmentedArc(centerX, centerY, arcInnerRadius, arcOuterRadius, startAng, endAng, totalSegments, activeSegments)
+
+            -- Draw active ticks on top (Optimized loop: sets material/font once, caches colors to minimize state switches)
+            render.setMaterial(materials.ticks)
+            local lastColor = nil
+            for val = 0, floor(s_smoothrpm), 100 do
+                local isRed = DrawRedlineColor and (val >= (data.rpmMax * redlineRPMPercent))
+                local isPowerband = DrawPowerbandColor and (val >= (data.rpmMax * PowerbandStartPercent) and val <= (data.rpmMax * PowerbandEndPercent))
+                local isWarning = DrawRedlineColor and (val >= (data.rpmMax * warningRPMPercent))
+                
+                local activeColor = colorTheme.accentNormal
+                if isRed then
+                    activeColor = colorTheme.accentAlert
+                elseif isPowerband then
+                    activeColor = colorTheme.powerbandTick
+                elseif isWarning then
+                    activeColor = colorTheme.accentWarning
+                end
+                
+                if activeColor ~= lastColor then
+                    render.setColor(activeColor)
+                    lastColor = activeColor
+                end
+                
+                local valPct = val / data.rpmMax
+                local valAng = startAng + valPct * totalRange
+                local radAng = rad(valAng)
+                local cosA, sinA = cos(radAng), sin(radAng)
+                
+                local tickLen = 5
+                local tickWidth = 1.0
+                if val % 1000 == 0 then
+                    tickLen = 15
+                    tickWidth = 3.0
+                elseif val % 500 == 0 then
+                    tickLen = 9
+                    tickWidth = 2.0
+                end
+                
+                local tickCenterR = tickOuterRadius - tickLen/2
+                render.drawTexturedRectRotated(centerX + cosA * tickCenterR, centerY + sinA * tickCenterR, tickLen, tickWidth, valAng)
+            end
+
+            -- Draw active digits on top (Separate loop to avoid font binding overhead)
+            render.setFont(fonts.rpmDigits)
+            local lastTextColor = nil
+            for val = 0, floor(s_smoothrpm), 1000 do
+                local isRed = DrawRedlineColor and (val >= (data.rpmMax * redlineRPMPercent))
+                local isPowerband = DrawPowerbandColor and (val >= (data.rpmMax * PowerbandStartPercent) and val <= (data.rpmMax * PowerbandEndPercent))
+                local isWarning = DrawRedlineColor and (val >= (data.rpmMax * warningRPMPercent))
+                
+                local activeColor = colorTheme.accentNormal
+                if isRed then
+                    activeColor = colorTheme.accentAlert
+                elseif isPowerband then
+                    activeColor = colorTheme.powerbandTick
+                elseif isWarning then
+                    activeColor = colorTheme.accentWarning
+                end
+                
+                if activeColor ~= lastTextColor then
+                    render.setColor(activeColor)
+                    lastTextColor = activeColor
+                end
+                
+                local valPct = val / data.rpmMax
+                local valAng = startAng + valPct * totalRange
+                local radAng = rad(valAng)
+                local cosA, sinA = cos(radAng), sin(radAng)
+                
+                render.drawSimpleText(centerX + cosA * numberRadius, centerY + sinA * numberRadius, tostring(floor(val / 1000)), 1, 1)
+            end
+
+            -- Inner Nested elements
+            if hasGear then
+                local gearText = "N"
+                local isAuto = AutoMode or (d.gearmode > 0)
+                if isAuto then
+                    if d.gearmode == 0 then gearText = "P"
+                    elseif d.gearmode == 1 then gearText = MultipleReverseGears and d.gear < 0 and "R" .. tostring(abs(d.gear)) or "R"
+                    elseif d.gearmode == 2 then gearText = "N"
+                    elseif d.gearmode == 3 then local g = (d.gear > 0) and tostring(floor(d.gear)) or ""; gearText = "D" .. g
+                    else 
+                        local modes = { [4] = "S", [5] = "E", [6] = "M" }
+                        local modeName = modes[d.gearmode] or tostring(floor(d.gearmode - 3))
+                        local g = (d.gear > 0) and tostring(floor(d.gear)) or ""
+                        gearText = modeName .. g
+                    end
+                else
+                    if d.gear == 0 then gearText = "N"
+                    elseif d.gear < 0 then gearText = MultipleReverseGears and "R" .. tostring(abs(floor(d.gear))) or "R"
+                    else gearText = tostring(floor(d.gear)) end
+                end
+
+                render.setFont(fonts.gearLabel)
+                render.setColor(colorTheme.textSecondary)
+                render.drawSimpleText(centerX, centerY - 80, "GEAR", 1, 1)
+
+                -- Flash the gear reading at shift RPM limit, turn warning amber at warning limit
+                local isShiftFlashing = pct > shiftRPMPercent and (floor(timer.systime() * 10) % 2 == 0)
+                render.setFont(fonts.gearNum)
+                if isShiftFlashing then
+                    render.setColor(colorTheme.accentAlert)
+                elseif shifterWarning and (pct <= shiftRPMPercent) then
+                    render.setColor(colorTheme.accentWarning)
+                else
+                    render.setColor(colorTheme.textPrimary)
+                end
+                render.drawSimpleText(centerX, centerY - 35, gearText, 1, 1)
+            end
+
+            -- Warning light symbols (Battery, Headlights, Handbrake, Engine) - Spaced horizontally at centerY + 75 in the dial center area to prevent digit overlaps
+            local iconW = 28
+            local iconH = 18
+            drawBatteryIcon(centerX - 18, centerY + 75, iconW, iconH, batteryLightActive)
+            drawLightsIcon(centerX - 54, centerY + 75, lightsOn, highBeamsOn)
+            drawHandbrakeIcon(centerX + 18, centerY + 75, 9, handbrakeActive)
+            drawEngineIcon(centerX + 54, centerY + 75, iconW, iconH, engineLightActive)
+
+            -- Cranking / Ignition status text overlay (shifted lower to centerY + 140 to prevent overlap)
+            if isCranking then
+                render.setFont(fonts.smallLabels)
+                render.setColor(colorTheme.accentWarning)
+                render.drawSimpleText(centerX, centerY + 140, "STARTING...", 1, 1)
+            end
+
+            if hasSpeed then
+                local dispSpeed = clamp(unitsTo(d.speed, speedUnitType), 0, 999)
+                render.setFont(fonts.mainSpeed)
+                render.setColor(colorTheme.textPrimary)
+                render.drawSimpleText(centerX, centerY + 30, string.format("%d", dispSpeed), 1, 1)
+
+                render.setFont(fonts.speedUnit)
+                render.setColor(colorTheme.accentNormal)
+                render.drawSimpleText(centerX, centerY + 115, speedLabels[speedUnitType], 1, 1)
+            end
+        else
+            -- RPM is disabled, draw Gear/Speed in standalone boxes
+            if hasGear then
+                local gearX = SwapGaugesSides and 250 or (nativeW - 250)
+                drawStandaloneGear(gearX, nativeH - 70, d.gear, d.gearmode, shifterWarning, pct)
+            end
+            if hasSpeed then
+                local speedXOffset = hasGear and 370 or 250
+                local speedX = SwapGaugesSides and speedXOffset or (nativeW - speedXOffset)
+                drawStandaloneSpeed(speedX, nativeH - 70, d.speed, speedUnitType)
+            end
+            -- Draw standalone warning lights
+            local iconW = 28
+            local iconH = 18
+            local batteryX   = SwapGaugesSides and 50  or (nativeW - 200)
+            local lightsX    = SwapGaugesSides and 100 or (nativeW - 150)
+            local handbrakeX = SwapGaugesSides and 150 or (nativeW - 100)
+            local engineX    = SwapGaugesSides and 200 or (nativeW - 50)
+            
+            drawBatteryIcon(batteryX, nativeH - 150, iconW, iconH, batteryLightActive)
+            drawLightsIcon(lightsX, nativeH - 150, lightsOn, highBeamsOn)
+            drawHandbrakeIcon(handbrakeX, nativeH - 150, 9, handbrakeActive)
+            drawEngineIcon(engineX, nativeH - 150, iconW, iconH, engineLightActive)
+        end
+
+        -- 2. Draw Pedal Inputs
+        if hasInput then
+            local inputY = centerY + mainRadius + 5
+            if not hasRPM then
+                inputY = nativeH - 150
+            end
+            
+            local rawC = clamp(d.clutch / MaxClutchInput, 0, 1)
+            local rawB = clamp(d.brake / MaxBrakeInput, 0, 1)
+            local rawT = clamp(d.throttle / MaxThrottleInput, 0, 1)
+
+            local cNorm = InvertClutchInput and (1 - rawC) or rawC
+            local bNorm = InvertBrakeInput and (1 - rawB) or rawB
+            local tNorm = InvertThrottleInput and (1 - rawT) or rawT
+            
+            drawInputBox(centerX, inputY, tNorm, bNorm, cNorm)
+            
+            if ShowPedalTelemetryValues then
+                render.setFont(fonts.smallLabels)
+                render.setColor(colorTheme.textSecondary)
+                render.drawSimpleText(centerX, inputY + 44, string.format("T: %.0f%%  B: %.0f%%  C: %.0f%%", tNorm * 100, bNorm * 100, cNorm * 100), 1, 1)
+            end
+        end
+
+        -- 3. Draw Turbo Boost Gauge
+        if hasTurbo then
+            local turboRadius = 80
+            local turboX = SwapTurboSide and (centerX - mainRadius - turboRadius - 20) or (centerX + mainRadius + turboRadius + 20)
+            local turboY = centerY + mainRadius - turboRadius
+            if not hasRPM then
+                turboX = SwapTurboSide and 120 or (nativeW - 120)
+                turboY = nativeH - 240
+            end
+
+            -- Draw Pre-rendered Static Turbo Background from RT
+            if rtHasRendered then
+                render.setRenderTargetTexture("modern_hud_bg")
+                render.setColor(colorTheme.white or Color(255, 255, 255, 255))
+                render.drawTexturedRectUV(turboX - turboRadius, turboY - turboRadius, turboRadius * 2, turboRadius * 2, 350 / rtW_cached, 120 / rtH_cached, 510 / rtW_cached, 280 / rtH_cached)
+                render.setMaterial(materials.ticks)
+            end
+            
+            local tStart = 150 + TurboDialAngle
+            local tEnd = 390 + TurboDialAngle
+            local tPct = clamp(s_smoothturbo / data.maxturbopsi, 0, 1)
+            local activeTurboSegments = floor(tPct * 20)
+
+
+            if activeTurboSegments > 0 then
+                drawActiveSegmentedArc(turboX, turboY, turboRadius - 12, turboRadius - 5, tStart, tEnd, 20, activeTurboSegments)
+            end
+
+            render.setFont(fonts.turboText)
+            render.setColor(colorTheme.textPrimary)
+            render.drawSimpleText(turboX, turboY - 5, string.format("%.1f", s_smoothturbo), 1, 1)
+
+            render.setFont(fonts.smallLabels)
+            render.setColor(colorTheme.textSecondary)
+            render.drawSimpleText(turboX, turboY + 20, "BOOST PSI", 1, 1)
+        end
+
+        -- POP MATRIX SCALER
+        render.popMatrix()
+    end
+    
+    function interpolatedData(prev, cur)
+        local curtime = timer.systime()
+        local interval = cur.time - prev.time
+        if interval <= 0 then return cur end
+        local interpolation = clamp((curtime - cur.time)/interval, 0, 1)
+        
+        intdata.rpm = prev.rpm + (cur.rpm - prev.rpm) * interpolation
+        intdata.speed = prev.speed + (cur.speed - prev.speed) * interpolation
+        intdata.throttle = prev.throttle + (cur.throttle - prev.throttle) * interpolation
+        intdata.brake = prev.brake + (cur.brake - prev.brake) * interpolation
+        intdata.clutch = prev.clutch + (cur.clutch - prev.clutch) * interpolation
+        intdata.turbopsi = prev.turbopsi + (cur.turbopsi - prev.turbopsi) * interpolation
+        
+        intdata.gear = cur.gear
+        intdata.gearmode = cur.gearmode
+        intdata.ignition = cur.ignition
+        intdata.engineActive = cur.engineActive
+        intdata.rpmMax = cur.rpmMax
+        intdata.maxturbopsi = cur.maxturbopsi
+        intdata.lights = cur.lights
+        intdata.lightsa = cur.lightsa
+        intdata.active = cur.active
+        
+        return intdata 
+    end
+    
+    hook.add("hudconnected", "hud_Activate", function()
+        setupHUD()
+        hook.add("drawhud", "hud_RequestData", requestData)
+        hook.add("drawhud", "hud_DrawHUD", drawHUD)
+    end)
+    
+    hook.add("huddisconnected", "hud_Deactivate", function()
+        hook.remove("drawhud", "hud_RequestData")
+        hook.remove("drawhud", "hud_DrawHUD")
+    end)
+end
