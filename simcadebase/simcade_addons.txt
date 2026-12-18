@@ -116,7 +116,7 @@ if CLIENT then
             end)
         end
 
-        net.receive("Simcade_AddonState", function()
+        net.receive("sc_s", function()
             ctx.syncedState = net.readTable()
         end)
 
@@ -131,7 +131,7 @@ if CLIENT then
                 end
             end,
         }
-        net.receive("Simcade_AddonEvent", function()
+        net.receive("sc_e", function()
             local name = net.readString()
             local data = net.readTable()
             clientHost.runHook("OnClientEvent", name, data)

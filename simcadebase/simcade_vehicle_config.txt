@@ -32,7 +32,12 @@ NOTES:
     
     
     Changelog:
-        R8
+        R9:
+            Major network optimization (0 B/s when parked/off, ~45-50% less bandwidth while driving, easier multi-car spawning)
+            Added DEBUG_CFG.profileNet for live per-stream network usage profiling
+            Contact-patch lateral pivot & rollover/moose-test physics improvements
+            Fixed welded contraption yaw inertia scaling, countersteer/oversteer and uphill handling fixes
+        R8:
             Some fixes and throttle blip
         R7:
             Bug fixes and Cam FOV settings
@@ -63,10 +68,12 @@ CONFIG.DEBUG_CFG = {
     telemetry3D             = true,  -- Wheel grip bars and chassis axes
     pacejkaGraph            = true,  -- 2D Pacejka tire telemetry panel
     tireDebug               = true,  -- Fallback tire debug overlay when telemetry3D / pacejkaGraph are omitted
-    camberDebug             = true,  -- Camber and lateral-force readings at each wheel
+    camberDebug             = true,  -- 3D road-normal vs tire-up camber vectors at each wheel
+    wheelCards              = true,  -- Per-wheel info cards (load, camber, slip, lateral force)
     axleDebug               = true,  -- Solid axle beam, spring seats, center height and articulation
     weightShift             = true,  -- Weight shift panel, G-ball and vertical-G bar
     profileCPU              = false, -- Print Starfall CPU profiling breakdown to console
+    profileNet              = false, -- Print Starfall network bandwidth breakdown (B/s per stream) to console
     warnEngineCurveMismatch = true,  -- Log once at init if requested torque/power/RPM targets conflict or are clamped
 }
 
@@ -183,6 +190,8 @@ CONFIG.SUSPENSION_CFG = {
     rollRecoveryMult       = 1.0, -- How quickly the tire-driven roll couple fades on turn exit. 1 = normal, higher unwinds sooner.
     invertPitchTransfer    = false,
     invertRollTransfer     = false,
+    rolloverEnabled        = false, -- Opt-in CG-height moose-test rollover when cornering G exceeds track/CG stability
+    rolloverMult           = 1.0,   -- Overturning strength when rolloverEnabled = true (optional: rolloverCGHeight in Source inches)
     -- Tread/curb traces and SuspensionSounds thresholds are in Section 9 below.
 }
 
@@ -943,7 +952,7 @@ CONFIG.SUSPENSION_CFG.curbMinHeight        = 1.75  -- Minimum rise in Source uni
 CONFIG.SUSPENSION_CFG.curbProbeHeightRatio = 0.14  -- Lower curb probe height as fraction of wheel radius
 CONFIG.SUSPENSION_CFG.curbProbeMaxHeight   = 4.5   -- Max height (units) above ground for lower probe (so big wheels still catch curbs)
 CONFIG.SUSPENSION_CFG.curbProbeDistMult    = 1.00  -- Scale the forward tread and lateral half-width probe reach
-CONFIG.SUSPENSION_CFG.curbWallHeightRatio  = 0.82  -- Obstacles taller than this fraction of wheel radius act as walls
+CONFIG.SUSPENSION_CFG.curbWallHeightRatio  = 0.92  -- Obstacles taller than this fraction of wheel radius act as walls
 CONFIG.SUSPENSION_CFG.curbWallImpulseMult  = 0.80  -- Per-wheel horizontal wall-block impulse multiplier
 CONFIG.SUSPENSION_CFG.curbSideImpulseMult  = 0.25  -- Per-wheel lateral curb catch strength
 CONFIG.SUSPENSION_CFG.curbVerticalHopMult  = 0.02  -- Per-wheel upward suspension jolt on sideways curb impact

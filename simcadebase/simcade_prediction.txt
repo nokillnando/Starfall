@@ -4,78 +4,137 @@
 SimcadePrediction = {}
 local P = SimcadePrediction
 -- Change the channel when the packet layout changes so older clients cannot replay it.
-local snapshotChannel = "Simcade_DriveSnapshot_v7"
-local gears = {"gear", "req", "state", "want", "shifting", "clutch"}
+local snapshotChannel = "sc_p8"
+local IN_TO_M = 0.0254
 local function array(v, scale)
     return {[0] = v.x * scale, v.y * scale, v.z * scale}
-end
-local function vector(a)
-    return Vector(a[0], a[1], a[2])
 end
 
 if SERVER then
     local floor = math.floor
+    local abs = math.abs
     local clamp = math.clamp or function(v, a, b) return v < a and a or (v > b and b or v) end
-    local tmpVec = Vector(0, 0, 0)
+    local lastDriver, lastBase, lastMass, lastCompound
+    local lastComX, lastComY, lastComZ
+    local staticBurst, nextStaticRefresh = 0, 0
+
+    local function writeUnit16(v)
+        net.writeInt(clamp(floor(v.x * 32767 + 0.5), -32767, 32767), 16)
+        net.writeInt(clamp(floor(v.y * 32767 + 0.5), -32767, 32767), 16)
+        net.writeInt(clamp(floor(v.z * 32767 + 0.5), -32767, 32767), 16)
+    end
+    local function writeVec16(v, scale)
+        net.writeInt(clamp(floor(v.x * scale + 0.5), -32767, 32767), 16)
+        net.writeInt(clamp(floor(v.y * scale + 0.5), -32767, 32767), 16)
+        net.writeInt(clamp(floor(v.z * scale + 0.5), -32767, 32767), 16)
+    end
+
     function P.send(driver, base, pod, car, pos, fwd, up, vel, omega, ground, loads, mass, compound, ignition, active, gearUp, gearDown, turboRPM, comLocal, sendPacket)
+        local now = timer.curtime()
         net.start(snapshotChannel)
         net.writeEntity(base)
         net.writeEntity(pod)
-        net.writeFloat(timer.curtime())
+        net.writeFloat(now)
         net.writeBool(active)
-        if not active then return sendPacket(driver, true) end
-        net.writeFloat(driver:getPing() * 0.001)
+        if not active then
+            if sendPacket(driver, true) then
+                staticBurst = 0
+                return true
+            end
+            return false
+        end
+
+        local staticChanged = (driver ~= lastDriver) or (base ~= lastBase)
+            or (mass ~= lastMass) or (compound ~= lastCompound)
+            or (comLocal.x ~= lastComX) or (comLocal.y ~= lastComY) or (comLocal.z ~= lastComZ)
+        local sendStatic = staticChanged or staticBurst > 0 or now >= nextStaticRefresh
+
+        net.writeUInt(clamp(floor(driver:getPing() + 0.5), 0, 250), 8)
         net.writeBool(gearUp == true)
         net.writeBool(gearDown == true)
+        local running = ignition.running == true
+        net.writeBool(running)
+        net.writeBool(car.manualBox == true)
+        net.writeUInt(clamp(car.autoRange or 0, 0, 3), 2)
+        net.writeBool(sendStatic)
+        if sendStatic then
+            net.writeVector(comLocal)
+            net.writeFloat(mass)
+            net.writeString(compound)
+        end
+
         net.writeVector(pos)
-        net.writeVector(comLocal)
-        net.writeVector(fwd)
-        net.writeVector(up)
-        net.writeVector(vel)
-        net.writeVector(omega)
-        net.writeFloat(mass)
-        net.writeString(compound)
-        net.writeBool(ignition.running)
-        net.writeFloat(ignition.crankRPM or 0)
-        net.writeBool(car.manualBox)
-        net.writeUInt(car.autoRange or 0, 2)
+        writeUnit16(fwd)
+        writeUnit16(up)
+        writeVec16(vel, 2)
+        writeVec16(omega, 256)
+
+        if not running then
+            net.writeUInt(clamp(floor((ignition.crankRPM or 0) + 0.5), 0, 65535), 16)
+        end
         local eng = car.eng
-        net.writeFloat(eng.w)
-        net.writeFloat(eng.T)
-        net.writeFloat(car.simClutch or 1)
-        net.writeFloat(eng.inductionTorqueRatio or 1)
-        net.writeFloat(turboRPM)
-        net.writeFloat(eng.manifoldAbsPSI or 0)
+        net.writeInt(clamp(floor((eng.w or 0) * 10 + 0.5), -32767, 32767), 16)
+        net.writeUInt(clamp(floor((eng.T or 0) * 1023 + 0.5), 0, 1023), 10)
+        net.writeUInt(clamp(floor((car.simClutch or 1) * 1023 + 0.5), 0, 1023), 10)
         net.writeFloat(car.now or 0)
-        net.writeFloat(car.drivelineOscW or 0)
-        net.writeFloat(car.drivelineOscV or 0)
+
+        local indRatio = eng.inductionTorqueRatio or 1
+        local mapAbs = eng.manifoldAbsPSI or 0
+        local tRpm = turboRPM or 0
+        local hasInduction = abs(indRatio - 1) > 0.001 or tRpm > 1 or mapAbs > 0.01
+        net.writeBool(hasInduction)
+        if hasInduction then
+            net.writeUInt(clamp(floor(indRatio * 1000 + 0.5), 0, 65535), 16)
+            net.writeUInt(clamp(floor(tRpm * 0.5 + 0.5), 0, 65535), 16)
+            net.writeUInt(clamp(floor(mapAbs * 100 + 0.5), 0, 65535), 16)
+        end
+
+        local oscW = car.drivelineOscW or 0
+        local oscV = car.drivelineOscV or 0
+        local shiftFromW = car._shiftFromW or 0
+        local shuntAvg = car._shuntTqAvg or 0
+        local hasOsc = abs(oscW) > 0.005 or abs(oscV) > 0.5 or shiftFromW > 0 or abs(shuntAvg) > 0.002
         net.writeInt(clamp(car._prevShiftGear or 1, -128, 127), 8)
         net.writeBool(car._prevShiftEngaged == true)
         net.writeBool(car._shiftPending == true)
-        net.writeFloat(car._shiftFromW or 0)
-        net.writeFloat(car._shuntTqAvg or 0)
+        net.writeBool(hasOsc)
+        if hasOsc then
+            net.writeInt(clamp(floor(oscW * 200 + 0.5), -32767, 32767), 16)
+            net.writeInt(clamp(floor(oscV * 2 + 0.5), -32767, 32767), 16)
+            net.writeUInt(clamp(floor(shiftFromW * 10 + 0.5), 0, 65535), 16)
+            net.writeInt(clamp(floor(shuntAvg * 500 + 0.5), -32767, 32767), 16)
+        end
+
         local drv = car.drv
-        net.writeFloat(drv.u16Deg or 0)
-        net.writeFloat(drv.smoothedLat or 0)
-        net.writeInt(drv.gear, 8)
-        net.writeBool(drv.reversing or false)
-        net.writeBool(drv.brakeLatch or false)
-        net.writeBool(drv.revBrakeLatch or false)
-        net.writeBool(drv.reverseLaunch or false)
-        net.writeFloat(drv.reverseHold or 0)
-        net.writeFloat(drv.brk or 0)
-        net.writeBool(drv.forwardLaunch or false)
-        net.writeFloat(drv.forwardHold or 0)
-        net.writeBool(car.frontLockActive or false)
-        net.writeBool(car.rearLockActive or false)
-        net.writeBool(car.allLockActive or false)
+        net.writeInt(clamp(floor((drv.u16Deg or 0) * 100 + 0.5), -32767, 32767), 16)
+        net.writeInt(clamp(floor((drv.smoothedLat or 0) * 100 + 0.5), -32767, 32767), 16)
+        net.writeInt(clamp(drv.gear or 0, -128, 127), 8)
+        net.writeBool(drv.reversing == true)
+        net.writeBool(drv.brakeLatch == true)
+        net.writeBool(drv.revBrakeLatch == true)
+        net.writeBool(drv.reverseLaunch == true)
+        net.writeBool(drv.forwardLaunch == true)
+        net.writeUInt(clamp(floor((drv.brk or 0) * 1023 + 0.5), 0, 1023), 10)
+        local revHold = drv.reverseHold or 0
+        local fwdHold = drv.forwardHold or 0
+        local hasHolds = revHold > 0.001 or fwdHold > 0.001
+        net.writeBool(hasHolds)
+        if hasHolds then
+            net.writeUInt(clamp(floor(revHold * 1000 + 0.5), 0, 4095), 12)
+            net.writeUInt(clamp(floor(fwdHold * 1000 + 0.5), 0, 4095), 12)
+        end
+        net.writeBool(car.frontLockActive == true)
+        net.writeBool(car.rearLockActive == true)
+        net.writeBool(car.allLockActive == true)
+
         local dt = car.dt
-        net.writeFloat(dt.gear)
-        net.writeFloat(dt.req)
-        net.writeFloat(dt.state)
-        net.writeFloat(dt.want)
-        net.writeFloat(dt.shifting)
-        net.writeFloat(dt.clutch)
+        net.writeInt(clamp(dt.gear or 1, -128, 127), 8)
+        net.writeInt(clamp(dt.req or 1, -128, 127), 8)
+        net.writeUInt(clamp(dt.state or 0, 0, 3), 2)
+        net.writeInt(clamp(dt.want or 0, -128, 127), 8)
+        net.writeUInt(clamp(dt.shifting or 0, 0, 3), 2)
+        net.writeUInt(clamp(floor((dt.clutch or 0) * 4095 + 0.5), 0, 4095), 12)
+
         local carNow = car.now or 0
         net.writeUInt(clamp(floor(math.max(0, (car.shiftHoldEnd or 0) - carNow) * 1000 + 0.5), 0, 65535), 16)
         net.writeUInt(clamp(floor(math.max(0, (car.nextDownshiftTime or 0) - carNow) * 1000 + 0.5), 0, 65535), 16)
@@ -95,29 +154,57 @@ if SERVER then
             net.writeInt(clamp(car.blipTargetGear or 1, -128, 127), 8)
             net.writeBool(car._blipClutchMode == true)
         end
+
+        local posMx, posMy, posMz = pos.x * IN_TO_M, pos.y * IN_TO_M, pos.z * IN_TO_M
         local wheels = car.wheels
         for i = 0, 3 do
             local g = ground[i]
-            local gp, gn = g.p, g.n
-            tmpVec.x, tmpVec.y, tmpVec.z = gp[0], gp[1], gp[2]
-            net.writeVector(tmpVec)
-            tmpVec.x, tmpVec.y, tmpVec.z = gn[0], gn[1], gn[2]
-            net.writeVector(tmpVec)
-            net.writeUInt(g.s, 8)
-            net.writeUInt(g.matType or 0, 8)
-            net.writeFloat(loads[i] or 0)
             local w = wheels[i]
-            net.writeFloat(w.w)
+            local ld = loads[i] or 0
+            local grounded = (ld > 0.001) or ((g.s or 0) > 0)
+            net.writeInt(clamp(floor((w.w or 0) * 20 + 0.5), -32767, 32767), 16)
             net.writeInt(clamp(floor((w.travelCamberDeg or 0) * 100 + 0.5), -32768, 32767), 16)
-            if i == 0 or i == 3 then net.writeFloat(w.beamRollDeg or 0) end
+            net.writeBool(grounded)
+            if grounded then
+                local gp, gn = g.p, g.n
+                net.writeInt(clamp(floor((gp[0] - posMx) * 1000 + 0.5), -32767, 32767), 16)
+                net.writeInt(clamp(floor((gp[1] - posMy) * 1000 + 0.5), -32767, 32767), 16)
+                net.writeInt(clamp(floor((gp[2] - posMz) * 1000 + 0.5), -32767, 32767), 16)
+                net.writeInt(clamp(floor(gn[0] * 2047 + 0.5), -2047, 2047), 12)
+                net.writeInt(clamp(floor(gn[1] * 2047 + 0.5), -2047, 2047), 12)
+                net.writeInt(clamp(floor(gn[2] * 2047 + 0.5), -2047, 2047), 12)
+                net.writeUInt(clamp(g.s or 0, 0, 255), 8)
+                net.writeUInt(clamp(g.matType or 0, 0, 255), 8)
+                net.writeUInt(clamp(floor(ld * 100 + 0.5), 0, 65535), 16)
+            end
+            if i == 0 or i == 3 then
+                local roll = w.beamRollDeg or 0
+                local hasBeam = abs(roll) > 0.001
+                net.writeBool(hasBeam)
+                if hasBeam then
+                    net.writeInt(clamp(floor(roll * 100 + 0.5), -32767, 32767), 16)
+                end
+            end
         end
-        return sendPacket(driver, true)
+
+        if not sendPacket(driver, true) then return false end
+        if staticChanged then
+            lastDriver, lastBase, lastMass, lastCompound = driver, base, mass, compound
+            lastComX, lastComY, lastComZ = comLocal.x, comLocal.y, comLocal.z
+            staticBurst = 2
+            nextStaticRefresh = now + 2.0
+        elseif sendStatic then
+            if staticBurst > 0 then staticBurst = staticBurst - 1 end
+            nextStaticRefresh = now + 2.0
+        end
+        return true
     end
     return
 end
 
 function P.initClient(cfg)
     local car, base, pod, compound, mass, frame, view
+    local cachedComLocal, cachedMass, cachedCompound
     local lastSample, nextSample, lastSnapshot = nil, 0, -1
     local history, inputState = {}, {}
     local step = 1 / math.clamp(cfg.VEHICLE_CFG.UpdateRate or 30, 20, 60)
@@ -131,6 +218,14 @@ function P.initClient(cfg)
         local p = player()
         return isValid(seat) and p:inVehicle() and p:getVehicle() == seat
     end
+    local function readUnit16()
+        local v = Vector(net.readInt(16), net.readInt(16), net.readInt(16))
+        if v:getLengthSqr() < 1e-6 then return Vector(1, 0, 0) end
+        return v:getNormalized()
+    end
+    local function readVec16(invScale)
+        return Vector(net.readInt(16) * invScale, net.readInt(16) * invScale, net.readInt(16) * invScale)
+    end
 
     net.receive(snapshotChannel, function()
         local b, seat = net.readEntity(), net.readEntity()
@@ -138,6 +233,7 @@ function P.initClient(cfg)
         if not isValid(b) or not seated(seat) or (base == b and stamp <= lastSnapshot) then return end
         if b ~= base or seat ~= pod then
             car, view, history, inputState = nil, nil, {}, {}
+            cachedComLocal, cachedMass, cachedCompound = nil, nil, nil
             lastSample, nextSample = nil, 0
         end
         base, pod, lastSnapshot = b, seat, stamp
@@ -145,14 +241,29 @@ function P.initClient(cfg)
         local receivedAt = timer.curtime()
         -- A snapshot reflects the driver's native input from approximately
         -- one round trip earlier. Replay recent local inputs from that estimate.
-        local roundTrip = math.clamp(net.readFloat(), 0, 0.25)
+        local roundTrip = math.clamp(net.readUInt(8) * 0.001, 0, 0.25)
         local inputTime = receivedAt - roundTrip
         local gearUp, gearDown = net.readBool(), net.readBool()
-        local pos, comLocal = net.readVector(), net.readVector()
-        local fwd, up = net.readVector(), net.readVector()
+        local running = net.readBool()
+        local manualBox = net.readBool()
+        local autoRange = net.readUInt(2)
+        local hasStatic = net.readBool()
+        if hasStatic then
+            cachedComLocal = net.readVector()
+            cachedMass = net.readFloat()
+            cachedCompound = net.readString()
+        end
+        local comLocal, m, c = cachedComLocal, cachedMass, cachedCompound
+        if not comLocal or not m or not c then return end
+
+        local pos = net.readVector()
+        local fwd, up = readUnit16(), readUnit16()
         local left = up:cross(fwd)
-        local vel, omega = net.readVector(), net.readVector()
-        local m, c = net.readFloat(), net.readString()
+        if left:getLengthSqr() > 1e-6 then left = left:getNormalized() end
+        local vel = readVec16(0.5)
+        local omega = readVec16(1 / 256)
+        local crankRPM = (not running) and net.readUInt(16) or 0
+
         if not car or compound ~= c or mass ~= m then
             car = SimcadeVehiclePhysics.newFromConfig(cfg.VEHICLE_CFG, cfg.TIRE_CFG, cfg.SUSPENSION_CFG, cfg.ENGINE_CFG,
                 cfg.STEERING_CFG, cfg.WHEELS, m, c, cfg.AERO_CFG, cfg.BRAKE_CFG, cfg.DEBUG_CFG)
@@ -186,26 +297,45 @@ function P.initClient(cfg)
             end
             compound, mass = c, m
         end
-        frame = {pos = array(pos, 0.0254), vel = array(vel, 0.0254), omega = array(omega, 1),
+
+        local posM = array(pos, IN_TO_M)
+        frame = {pos = posM, vel = array(vel, IN_TO_M), omega = array(omega, 1),
             R = {[0]=fwd.x,fwd.y,fwd.z,left.x,left.y,left.z,up.x,up.y,up.z},
             receivedAt = receivedAt, inputTime = inputTime, roundTrip = roundTrip, gearUp = gearUp, gearDown = gearDown,
-            running = net.readBool(), crank = net.readFloat(), ground = {}, loads = {}, comLocal = comLocal}
-        car.manualBox = net.readBool()
-        car.autoRange = net.readUInt(2)
-        car.eng.w, car.eng.T, car.simClutch = net.readFloat(), net.readFloat(), net.readFloat()
+            running = running, crank = crankRPM, ground = {}, loads = {}, comLocal = comLocal}
+        car.manualBox = manualBox
+        car.autoRange = autoRange
+        car.eng.w = net.readInt(16) * 0.1
+        car.eng.T = net.readUInt(10) / 1023
+        car.simClutch = net.readUInt(10) / 1023
         car._baseRpm = car.eng.w * (60 / (2 * math.pi))
-        car.eng.inductionTorqueRatio = net.readFloat()
-        frame.turbo = {rpm = net.readFloat()}
-        local manifoldAbsPSI = net.readFloat()
         car.now = net.readFloat()
-        car.drivelineOscW = net.readFloat()
-        car.drivelineOscV = net.readFloat()
+
+        local manifoldAbsPSI = 0
+        if net.readBool() then
+            car.eng.inductionTorqueRatio = net.readUInt(16) * 0.001
+            frame.turbo = {rpm = net.readUInt(16) * 2}
+            manifoldAbsPSI = net.readUInt(16) * 0.01
+        else
+            car.eng.inductionTorqueRatio = 1
+            frame.turbo = {rpm = 0}
+        end
+
         car._prevShiftGear = net.readInt(8)
         car._prevShiftEngaged = net.readBool()
         car._shiftPending = net.readBool()
-        local shiftFromW = net.readFloat()
-        car._shiftFromW = shiftFromW > 0 and shiftFromW or nil
-        car._shuntTqAvg = net.readFloat()
+        if net.readBool() then
+            car.drivelineOscW = net.readInt(16) * 0.005
+            car.drivelineOscV = net.readInt(16) * 0.5
+            local shiftFromW = net.readUInt(16) * 0.1
+            car._shiftFromW = shiftFromW > 0 and shiftFromW or nil
+            car._shuntTqAvg = net.readInt(16) * 0.002
+        else
+            car.drivelineOscW = 0
+            car.drivelineOscV = 0
+            car._shiftFromW = nil
+            car._shuntTqAvg = 0
+        end
         car.rpm = math.max(0, car._baseRpm + car.drivelineOscW * (60 / (2 * math.pi)))
         frame.supercharger = {psi = 0, boost = 1.0}
         frame.manifold = (SimcadeEngine and SimcadeEngine.newManifoldState) and SimcadeEngine.newManifoldState(cfg.ENGINE_CFG) or nil
@@ -238,14 +368,29 @@ function P.initClient(cfg)
             car.eng.manifoldVacuum = frame.manifold.vacuumFrac
             car.eng.manifoldPSI = frame.manifold.gaugePSI
         end
-        car.drv.u16Deg, car.drv.smoothedLat = net.readFloat(), net.readFloat()
-        car.drv.gear, car.drv.reversing = net.readInt(8), net.readBool()
-        car.drv.brakeLatch, car.drv.revBrakeLatch = net.readBool(), net.readBool()
+        car.drv.u16Deg = net.readInt(16) * 0.01
+        car.drv.smoothedLat = net.readInt(16) * 0.01
+        car.drv.gear = net.readInt(8)
+        car.drv.reversing = net.readBool()
+        car.drv.brakeLatch = net.readBool()
+        car.drv.revBrakeLatch = net.readBool()
         car.drv.reverseLaunch = net.readBool()
-        car.drv.reverseHold, car.drv.brk = net.readFloat(), net.readFloat()
-        car.drv.forwardLaunch, car.drv.forwardHold = net.readBool(), net.readFloat()
+        car.drv.forwardLaunch = net.readBool()
+        car.drv.brk = net.readUInt(10) / 1023
+        if net.readBool() then
+            car.drv.reverseHold = net.readUInt(12) * 0.001
+            car.drv.forwardHold = net.readUInt(12) * 0.001
+        else
+            car.drv.reverseHold = 0
+            car.drv.forwardHold = 0
+        end
         car.frontLockActive, car.rearLockActive, car.allLockActive = net.readBool(), net.readBool(), net.readBool()
-        for _, k in ipairs(gears) do car.dt[k] = net.readFloat() end
+        car.dt.gear = net.readInt(8)
+        car.dt.req = net.readInt(8)
+        car.dt.state = net.readUInt(2)
+        car.dt.want = net.readInt(8)
+        car.dt.shifting = net.readUInt(2)
+        car.dt.clutch = net.readUInt(12) / 4095
         local predNow = car.now or 0
         car.shiftHoldEnd = predNow + net.readUInt(16) * 0.001
         car.nextDownshiftTime = predNow + net.readUInt(16) * 0.001
@@ -279,13 +424,38 @@ function P.initClient(cfg)
             car, frame, view, history = nil, nil, nil, {}
             return
         end
+        local posMx, posMy, posMz = posM[0], posM[1], posM[2]
+        local airDistM = 4000 * IN_TO_M
         for i = 0, 3 do
-            frame.ground[i] = {p = array(net.readVector(), 1), n = array(net.readVector(), 1),
-                s = net.readUInt(8), matType = net.readUInt(8)}
-            frame.loads[i], car.wheels[i].w = net.readFloat(), net.readFloat()
+            car.wheels[i].w = net.readInt(16) * 0.05
             car.wheels[i].travelCamberDeg = net.readInt(16) * 0.01
+            if net.readBool() then
+                local gp = {
+                    [0] = posMx + net.readInt(16) * 0.001,
+                    [1] = posMy + net.readInt(16) * 0.001,
+                    [2] = posMz + net.readInt(16) * 0.001,
+                }
+                local nx, ny, nz = net.readInt(12), net.readInt(12), net.readInt(12)
+                local nLen = math.sqrt(nx * nx + ny * ny + nz * nz)
+                local gn
+                if nLen > 1e-4 then
+                    local inv = 1 / nLen
+                    gn = {[0] = nx * inv, [1] = ny * inv, [2] = nz * inv}
+                else
+                    gn = {[0] = up.x, [1] = up.y, [2] = up.z}
+                end
+                frame.ground[i] = {p = gp, n = gn, s = net.readUInt(8), matType = net.readUInt(8)}
+                frame.loads[i] = net.readUInt(16) * 0.01
+            else
+                frame.ground[i] = {
+                    p = {[0] = posMx - up.x * airDistM, [1] = posMy - up.y * airDistM, [2] = posMz - up.z * airDistM},
+                    n = {[0] = up.x, [1] = up.y, [2] = up.z},
+                    s = 0, matType = 0,
+                }
+                frame.loads[i] = 0
+            end
             if i == 0 or i == 3 then
-                local roll = net.readFloat()
+                local roll = net.readBool() and (net.readInt(16) * 0.01) or 0
                 car.wheels[i].beamRollDeg = roll
                 car.wheels[i == 0 and 1 or 2].beamRollDeg = roll
             end

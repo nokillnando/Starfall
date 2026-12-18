@@ -69,6 +69,220 @@ function SimcadeCore.sendPacket(target, unreliable)
     return true
 end
 
+function SimcadeCore._applyContactBalanceCouple(Phys, Base, groundedSuspWheels, nGndSusp, comWorld, massCenterLocal, driverFwd, driverRight, driverUp, driverLeft, avgGroundNorm, supportScale, offsetScale, suspRollTorqueImp, absVx, signedLatSpeed, maxLy)
+    local abs, max, clamp = U.abs, U.max, U.clamp
+    local leftLd, rightLd, totLd = 0, 0, 0
+    local tauTrueRoll = 0
+    local nScale = supportScale * offsetScale
+    for i = 1, nGndSusp do
+        local w = groundedSuspWheels[i]
+        local ld = w.normalLoad or 0
+        if ld > 0 then
+            totLd = totLd + ld
+            if w.isRightSide then rightLd = rightLd + ld else leftLd = leftLd + ld end
+            tauTrueRoll = tauTrueRoll + (w.contactPos - comWorld):cross(w.suspImpulseVec * nScale):dot(driverFwd)
+        end
+    end
+    if totLd <= 0.001 then return suspRollTorqueImp end
+    local absTilt = abs(driverRight:dot(avgGroundNorm))
+    local balAlpha = 0
+    if leftLd <= 0.001 or rightLd <= 0.001 then
+        balAlpha = (absVx > 25 or abs(signedLatSpeed) > 25) and clamp((absTilt - 0.19) / 0.11, 0, 1) or 1
+    else
+        local ldImbal = abs(leftLd - rightLd) / totLd
+        balAlpha = clamp((absTilt - 0.24) / 0.12, 0, 1) * clamp((ldImbal - 0.65) / 0.25, 0, 1)
+    end
+    if balAlpha <= 0.01 then return suspRollTorqueImp end
+    -- Replace the fixed chassis-plane roll moment with the true contact-patch
+    -- normal-force torque about comWorld for real balance-angle & tipping physics.
+    local tauCurrentRoll = -suspRollTorqueImp
+    local deltaRollTorque = (tauTrueRoll - tauCurrentRoll) * balAlpha
+    if abs(deltaRollTorque) > 1e-4 then
+        local armLen = max(12, maxLy or 28)
+        local coupleImp = driverUp * (deltaRollTorque / (2 * armLen))
+        local physComWorld = Base:localToWorld(massCenterLocal)
+        local armVec = driverLeft * armLen
+        Phys:applyForceOffset(coupleImp, physComWorld + armVec)
+        Phys:applyForceOffset(-coupleImp, physComWorld - armVec)
+        suspRollTorqueImp = suspRollTorqueImp - deltaRollTorque
+    end
+    return suspRollTorqueImp
+end
+
+function SimcadeCore._solveContactLateralPivot(Base, groundedSuspWheels, nGndSusp, physicsCar, ctrlState, massCenterLocal, driverFwd, driverRight, avgGroundNorm, roadLeftVec, velWorld, angVelWorldRad, deltaAngVel, rollRate, suspRollTorqueImp, supportMass, supportScale, gripTiltScale, canTransferRoll, absVx, signedLatSpeed, centerImpulse, totalGripImpulse, addRestVec)
+    local abs, max, clamp = U.abs, U.max, U.clamp
+    local leftLoad, rightLoad, totalLoad = 0, 0, 0
+    local avgPatchX, avgPatchY, avgPatchZ = 0, 0, 0
+    local avgSupX, avgSupY, avgSupZ = 0, 0, 0
+    local jMaxSum = 0
+    local lowSpeedStatic = absVx < 15
+    for i = 1, nGndSusp do
+        local w = groundedSuspWheels[i]
+        local ld = w.normalLoad or 0
+        if ld > 0 then
+            totalLoad = totalLoad + ld
+            if w.isRightSide then rightLoad = rightLoad + ld else leftLoad = leftLoad + ld end
+            local cp = w.contactPos
+            avgPatchX = avgPatchX + cp.x * ld
+            avgPatchY = avgPatchY + cp.y * ld
+            avgPatchZ = avgPatchZ + cp.z * ld
+            local sv = w.supportVel
+            if sv then
+                avgSupX = avgSupX + sv.x * ld
+                avgSupY = avgSupY + sv.y * ld
+                avgSupZ = avgSupZ + sv.z * ld
+            end
+            local tire = physicsCar.wheels[w.physicsIndex]
+            local mu = 1.1
+            if tire then
+                local pkLat = (lowSpeedStatic and tire._pkLat and tire._pkLat > 0) and tire._pkLat or (tire.peakLatKN or 0)
+                local pkFz = (tire._pkFz and tire._pkFz > 0) and tire._pkFz or (tire.effectiveLoadKN or tire.load or 0)
+                if pkFz > 0.001 and pkLat > 0 then
+                    mu = clamp(pkLat / pkFz, 0.08, 2.2)
+                end
+            end
+            jMaxSum = jMaxSum + (ld * supportScale) * mu
+        end
+    end
+    if totalLoad <= 0.001 then ctrlState._lastPivotAlpha = 0 return centerImpulse, totalGripImpulse, nil, nil, false end
+    local rightDotNorm = driverRight:dot(avgGroundNorm)
+    local absTilt = abs(rightDotNorm)
+    local loadImbalance = abs(leftLoad - rightLoad) / totalLoad
+    local maxLy = ctrlState._subMaxLy or 28
+    local effIRoll = max(ctrlState._physIRoll or 1, supportMass * maxLy * maxLy * 0.25)
+    local pivotAlpha = 0
+    local isMovingFast = absVx > 25 or abs(signedLatSpeed) > 25
+    if leftLoad <= 0.001 or rightLoad <= 0.001 then
+        pivotAlpha = isMovingFast and clamp((absTilt - 0.19) / 0.11, 0, 1) or 1
+    elseif not canTransferRoll then
+        local tiltAct = (absTilt - 0.04) / 0.06
+        local rateAct = (abs(rollRate) - 3) / 12
+        local impAct  = (abs(suspRollTorqueImp) / effIRoll - 0.05) / 0.20
+        pivotAlpha = clamp(max(tiltAct, rateAct, impAct), 0, 1)
+    else
+        local tiltGate = clamp((absTilt - 0.24) / 0.12, 0, 1)
+        local loadGate = clamp((loadImbalance - 0.65) / 0.25, 0, 1)
+        pivotAlpha = tiltGate * loadGate
+    end
+    ctrlState._lastPivotAlpha = pivotAlpha
+    if pivotAlpha <= 0.01 then return centerImpulse, totalGripImpulse, nil, nil, false end
+
+    local invLoad = 1 / totalLoad
+    local avgPatch = Vector(avgPatchX * invLoad, avgPatchY * invLoad, avgPatchZ * invLoad)
+    local avgSupportVel = Vector(avgSupX * invLoad, avgSupY * invLoad, avgSupZ * invLoad)
+    local physComWorld = Base:localToWorld(massCenterLocal)
+    local rPatch = avgPatch - physComWorld
+    local rPatchDot = rPatch:dot(avgGroundNorm)
+    if rPatchDot >= -1 then return centerImpulse, totalGripImpulse, nil, nil, false end
+
+    local rVertDot = clamp(rPatchDot, -48, -2)
+    -- Soften only the tripping arm when already sliding fast toward the low side.
+    local vLatCom = (velWorld - avgSupportVel):dot(roadLeftVec)
+    local armScale = 1.0
+    if abs(vLatCom) > 180 and (vLatCom * rightDotNorm) > 0 then
+        armScale = clamp(180 / abs(vLatCom), 0.45, 1.0)
+    end
+    local rArm = rVertDot * armScale
+
+    local latDyn = totalGripImpulse and totalGripImpulse:dot(roadLeftVec) or 0
+    local latRest = addRestVec and addRestVec:dot(roadLeftVec) or 0
+    local existingLat = latDyn + latRest
+
+    -- Predict post-suspension patch slip with zero lateral tire impulse.
+    local baseCenterImp = centerImpulse and (centerImpulse - roadLeftVec * existingLat) or (-roadLeftVec * existingLat)
+    local vPostBase = velWorld + baseCenterImp / supportMass
+    local wPost = angVelWorldRad
+        + Base:localToWorldVector(deltaAngVel) * (math.pi / 180)
+        - driverFwd * (suspRollTorqueImp / effIRoll)
+    local vSlipLat = (vPostBase + wPost:cross(rPatch) - avgSupportVel):dot(roadLeftVec)
+
+    -- Contact-patch roll-pivot impulse: shifts COM over the planted tires while
+    -- counter-torquing COM roll spin so the chassis pivots about the wheels.
+    local invMassEff = (1 / supportMass) + (rVertDot * rArm) / effIRoll
+    local jMax = jMaxSum * gripTiltScale
+    local jFull = clamp((-vSlipLat / invMassEff) * 0.94, -jMax, jMax)
+    local jPivot = jFull * pivotAlpha
+
+    if abs(existingLat) > 1e-4 then
+        local strip = roadLeftVec * (existingLat * pivotAlpha)
+        centerImpulse = centerImpulse and (centerImpulse - strip) or (-strip)
+    end
+    if abs(jPivot) > 1e-3 then
+        local pivotLatImp = roadLeftVec * jPivot
+        local pivotPosVec = physComWorld + avgGroundNorm * rArm
+        totalGripImpulse = totalGripImpulse - roadLeftVec * (latDyn * pivotAlpha) + pivotLatImp
+        return centerImpulse, totalGripImpulse, pivotLatImp, pivotPosVec, (pivotAlpha > 0.5 and abs(vSlipLat) > 1.0)
+    end
+    return centerImpulse, totalGripImpulse, nil, nil, false
+end
+
+function SimcadeCore._applyMooseRolloverCouple(Phys, Base, groundedSuspWheels, nGndSusp, physicsCar, simMass, comWorld, massCenterLocal, driverRight, driverUp, driverLeft, avgGroundNorm, avgUpAlign, roadLeftVec, totalGripImpulse, rawCornerLiftSum, supportMass, supportScale, gravity, dt, pivotAlpha, maxLy, suspCfg, wsCfg)
+    if (pivotAlpha or 0) >= 0.99 or dt <= 0 or supportMass <= 0 then return end
+    local abs, max, min, clamp = U.abs, U.max, U.min, U.clamp
+    local rolloverMult = suspCfg.rolloverMult or 1.0
+    if rolloverMult <= 0 then return end
+    local jLat = totalGripImpulse and totalGripImpulse:dot(roadLeftVec) or 0
+    local latG = jLat / (supportMass * (9.81 * M_TO_IN) * dt)
+    if abs(latG) <= 0.55 then return end
+
+    local totalLd, patchX, patchY, patchZ = 0, 0, 0, 0
+    local effLoadKNSum = 0
+    for i = 1, nGndSusp do
+        local w = groundedSuspWheels[i]
+        local ld = w.normalLoad or 0
+        if ld > 0 then
+            totalLd = totalLd + ld
+            local cp = w.contactPos
+            patchX = patchX + cp.x * ld
+            patchY = patchY + cp.y * ld
+            patchZ = patchZ + cp.z * ld
+            local tire = physicsCar and physicsCar.wheels and physicsCar.wheels[w.physicsIndex]
+            if tire then
+                effLoadKNSum = effLoadKNSum + (tire.effectiveLoadKN or tire.load or 0)
+            end
+        end
+    end
+    if totalLd <= 0.001 then return end
+    local invLd = 1 / totalLd
+    local avgPatch = Vector(patchX * invLd, patchY * invLd, patchZ * invLd)
+    local physCgH = -(avgPatch - comWorld):dot(avgGroundNorm)
+    local cgH = suspCfg.rolloverCGHeight
+    if not cgH then
+        local suspCg = (suspCfg.centerOfMassHeight or 14) * 1.15
+        -- Ignore stock hatchback/sedan default CGHeight (~0.55m); honor tall SUV/truck values (> 0.62m).
+        local wsCgTall = (wsCfg and wsCfg.CGHeight and wsCfg.CGHeight > 0.62) and (wsCfg.CGHeight * M_TO_IN) or 0
+        cgH = max(suspCg, wsCgTall, physCgH * 0.75)
+    end
+    if cgH <= 4 then return end
+
+    local halfTrack = max(12, maxLy or 28)
+    local rightDotNorm = driverRight:dot(avgGroundNorm)
+    local sinOutRoll = (latG >= 0) and (-rightDotNorm) or rightDotNorm
+    local cosRoll = clamp(avgUpAlign or 1, 0.25, 1.0)
+    local nImp = rawCornerLiftSum:dot(avgGroundNorm) * supportScale
+    local vertGSusp = nImp / max(1, supportMass * gravity * dt)
+    -- Include aero downforce load (computed in tire effectiveLoadKN) so high-downforce
+    -- sports cars gain rollover resistance alongside their higher cornering G.
+    local vertGAero = (simMass > 0 and effLoadKNSum > 0) and (effLoadKNSum / (simMass * 0.00981)) or vertGSusp
+    local vertG = clamp(max(vertGSusp, vertGAero), 0.35, 4.0)
+    local effHalfTrack = max(0, halfTrack * cosRoll - cgH * max(0, sinOutRoll))
+    local effSSF = (effHalfTrack / cgH) * vertG
+    local excessG = abs(latG) - effSSF
+    if excessG <= 0 then return end
+
+    -- Physical overturning roll couple when lateral grip exceeds track/CG stability
+    -- (moose test), handing off smoothly to the 2-wheel contact-patch solver via (1 - pivotAlpha).
+    local signLat = (latG >= 0) and 1 or -1
+    local tauOverturn = signLat * min(excessG, 0.75) * 0.65 * rolloverMult * (supportMass * gravity * cgH * dt) * (1 - (pivotAlpha or 0))
+    if abs(tauOverturn) > 1e-3 then
+        local coupleImp = driverUp * (tauOverturn / (2 * halfTrack))
+        local physComWorld = Base:localToWorld(massCenterLocal)
+        local armVec = driverLeft * halfTrack
+        Phys:applyForceOffset(coupleImp, physComWorld + armVec)
+        Phys:applyForceOffset(-coupleImp, physComWorld - armVec)
+    end
+end
+
 function SimcadeCore.init(CONFIG)
     CONFIG = CONFIG or {}
     SimcadeTires.applySurfaceProfiles(CONFIG)
@@ -150,23 +364,33 @@ function SimcadeCore.init(CONFIG)
         if SimcadeSounds and SimcadeSounds.initClient then SimcadeSounds.initClient(CONFIG) end
         if SimcadeCamera and SimcadeCamera.initClient then SimcadeCamera.initClient(CONFIG) end
 
-        net.receive("Simcade_TireEffects", function()
+        net.receive("sc_f", function()
             local function direction()
                 return Vector(net.readInt(8), net.readInt(8), net.readInt(8)) / 127
             end
             local fwd, up = direction(), direction()
-            local first, count = net.readUInt(32), net.readUInt(4)
+            local first, count = net.readUInt(8), net.readUInt(4)
             local now = timer.curtime()
             for i = first, first + count - 1 do
-                local pos, normal = net.readVector(), direction()
-                local skid, material = net.readUInt(8) / 170, net.readUInt(8)
-                local rimSpeed, grounded = net.readUInt(16), net.readBool()
-                local width, rear = net.readUInt(8), net.readBool()
-                if SimcadeSkidmarks and SimcadeSkidmarks.sampleWheel then
-                    SimcadeSkidmarks.sampleWheel(i, pos, normal, skid, material, width, rear)
-                end
-                if SimcadeEffects and SimcadeEffects.sampleWheel then
-                    SimcadeEffects.sampleWheel(i, pos, skid, material, rimSpeed, grounded, now, fwd, up)
+                if net.readBool() then
+                    local pos, normal = net.readVector(), direction()
+                    local skid, material = net.readUInt(8) / 170, net.readUInt(8)
+                    local rimSpeed, grounded = net.readUInt(16), net.readBool()
+                    local width, rear = net.readUInt(8), net.readBool()
+                    if SimcadeSkidmarks and SimcadeSkidmarks.sampleWheel then
+                        SimcadeSkidmarks.sampleWheel(i, pos, normal, skid, material, width, rear)
+                    end
+                    if SimcadeEffects and SimcadeEffects.sampleWheel then
+                        SimcadeEffects.sampleWheel(i, pos, skid, material, rimSpeed, grounded, now, fwd, up)
+                    end
+                else
+                    local rear = net.readBool()
+                    if SimcadeSkidmarks and SimcadeSkidmarks.sampleWheel then
+                        SimcadeSkidmarks.sampleWheel(i, Vector(), up, 0, 0, 0, rear)
+                    end
+                    if SimcadeEffects and SimcadeEffects.sampleWheel then
+                        SimcadeEffects.sampleWheel(i, Vector(), 0, 0, 0, false, now, fwd, up)
+                    end
                 end
             end
         end)
@@ -314,6 +538,11 @@ function SimcadeCore.init(CONFIG)
     local function traceFilterFn(ent)
         filterCache.calls = filterCache.calls + 1
         if not ent or filterSeen[ent] then return false end
+        local parent = ent.getParent and ent:getParent()
+        if isValid(parent) and filterSeen[parent] then
+            filterSeen[ent] = true
+            return false
+        end
         local cache = traceMinMass > 0 and filterCache.tread or filterCache.wall
         local cached = cache[ent]
         if cached ~= nil then return cached end
@@ -400,22 +629,98 @@ function SimcadeCore.init(CONFIG)
     local cachedRestForcePerSec = nil
     local skippedRestApplied = Vector(0, 0, 0)
     local lastPhysTickTime = 0
-    local nextAudioNetTime, nextFxNetTime, nextHudNetTime, nextWheelDebugNetTime = 0, 0, 0, 0
+    ctrlState._nextAudioNetTime = 0
+    ctrlState._nextFxNetTime = 0
+    ctrlState._nextHudNetTime = 0
+    ctrlState._nextWheelDebugNetTime = 0
     ctrlState.wheelPage, ctrlState.fxPage = 1, 1
     ctrlState.wheelBaselines, ctrlState.wheelKeyframes = {}, {}
-    local prevHadTireFx = false
-    local HUD_CFG = CONFIG.HUD_CFG or {}
-    local dbgMasterRaw = pickVal(DEBUG_CFG.enabled, HUD_CFG.debugEnabled)
-    local debugHudMaster = (dbgMasterRaw ~= nil) and (dbgMasterRaw == true) or (dbgMasterRaw == nil and HUD_CFG.enabled ~= false)
-    local debugRaysEnabled = debugHudMaster and (pickVal(DEBUG_CFG.suspensionRays, TIRE_CFG.ShowSuspensionRays) == true)
-    ctrlState._profileCPU = (pickVal(DEBUG_CFG.profileCPU, VEHICLE_CFG.ProfileCPU) == true)
-    ctrlState._debugAxle = (pickVal(DEBUG_CFG.axleDebug, SUSPENSION_CFG.showAxleDebug) == true)
-    ctrlState._wantsWheelDbg = debugHudMaster and (
-        (pickVal(DEBUG_CFG.tireDebug, TIRE_CFG.ShowTireDebug) == true)
-        or (pickVal(DEBUG_CFG.pacejkaGraph, TIRE_CFG.ShowPacejkaGraph) == true)
-        or (pickVal(DEBUG_CFG.telemetry3D, TIRE_CFG.ShowTelemetry3D) == true)
-        or (pickVal(DEBUG_CFG.weightShift, ctrlState._weightShiftCfg and ctrlState._weightShiftCfg.ShowDebug) == true)
-    )
+    ctrlState._prevHadTireFx = false
+    do
+        local HUD_CFG = CONFIG.HUD_CFG or {}
+        local hudMasterEnabled = (HUD_CFG.enabled ~= false)
+        local wantsSpeedo = hudMasterEnabled and (HUD_CFG.showSpeedo ~= false)
+        local dbgMasterRaw = pickVal(DEBUG_CFG.enabled, HUD_CFG.debugEnabled)
+        local debugHudMaster = (dbgMasterRaw ~= nil) and (dbgMasterRaw == true) or (dbgMasterRaw == nil and hudMasterEnabled)
+        local debugRaysEnabled = debugHudMaster and (pickVal(DEBUG_CFG.suspensionRays, TIRE_CFG.ShowSuspensionRays) == true)
+        local dbgTelemetryHUD = pickVal(DEBUG_CFG.telemetryHUD, TIRE_CFG.ShowTelemetryHUD) ~= false
+        local dbgTelemetry3D = pickVal(DEBUG_CFG.telemetry3D, TIRE_CFG.ShowTelemetry3D)
+        local dbgTireDebug = pickVal(DEBUG_CFG.tireDebug, TIRE_CFG.ShowTireDebug) == true
+        local dbgWantCamber = debugHudMaster and dbgTelemetryHUD and (pickVal(DEBUG_CFG.camberDebug, TIRE_CFG.ShowCamberDebug) == true)
+        local dbgWantCards = debugHudMaster and dbgTelemetryHUD and (
+            (DEBUG_CFG.wheelCards == true)
+            or (DEBUG_CFG.wheelCards == nil and (dbgWantCamber or dbgTireDebug or (dbgTelemetry3D == true)))
+        )
+        local dbgWantWS = debugHudMaster and (pickVal(DEBUG_CFG.weightShift, ctrlState._weightShiftCfg and ctrlState._weightShiftCfg.ShowDebug) ~= false)
+            and (dbgTelemetryHUD or (pickVal(DEBUG_CFG.weightShift, ctrlState._weightShiftCfg and ctrlState._weightShiftCfg.ShowDebug) == true))
+        local wantsApexSteer = (CAMERA_CFG.enabled ~= false) and (CAMERA_CFG.fpv ~= nil) and (CAMERA_CFG.fpv.apexLookSteer == true)
+        local wantsLiveHud = wantsSpeedo or dbgWantWS or wantsApexSteer
+        local audioNetEnabled = (CONFIG.SOUND_CFG == nil or CONFIG.SOUND_CFG.enabled ~= false) and TIRE_CFG.EnableAudio ~= false
+        local fxSkidEnabled = (TIRE_CFG.EnableSkidmarks ~= false) and ((CONFIG.SKID_CFG == nil) or (CONFIG.SKID_CFG.enabled ~= false))
+        local fxPartEnabled = (TIRE_CFG.EnableParticles ~= false) and ((CONFIG.EFFECT_CFG == nil) or (CONFIG.EFFECT_CFG.enabled ~= false))
+        local fxAnyEnabled = fxSkidEnabled or fxPartEnabled
+        local fxMinSkid = 0.06
+        if fxSkidEnabled and CONFIG.SKID_CFG then
+            local rel = tonumber(CONFIG.SKID_CFG.SkidReleaseThreshold) or tonumber(CONFIG.SKID_CFG.SkidThreshold) or 0.08
+            fxMinSkid = math.min(fxMinSkid, math.max(0.02, rel - 0.02))
+        end
+        if fxPartEnabled and CONFIG.EFFECT_CFG then
+            local smk = tonumber(CONFIG.EFFECT_CFG.smokeThreshold) or 0.14
+            fxMinSkid = math.min(fxMinSkid, math.max(0.02, smk - 0.02))
+        end
+        local rollEffectMinSpd = {}
+        if fxPartEnabled then
+            local defaultRollStart = { [68] = 20, [74] = 60, [78] = 20, [85] = 200 }
+            local fxSurfaces = CONFIG.EFFECT_CFG and CONFIG.EFFECT_CFG.Surfaces or {}
+            for matId, spd in pairs(defaultRollStart) do
+                local sCfg = fxSurfaces[matId]
+                if sCfg == nil then
+                    rollEffectMinSpd[matId] = spd
+                elseif type(sCfg) == "table" and sCfg.enabled ~= false and sCfg.roll and sCfg.roll.enabled ~= false then
+                    rollEffectMinSpd[matId] = tonumber(sCfg.roll.startAt) or spd
+                end
+            end
+            for matId, sCfg in pairs(fxSurfaces) do
+                if type(matId) == "number" and type(sCfg) == "table" and sCfg.enabled ~= false and sCfg.roll and sCfg.roll.enabled ~= false then
+                    rollEffectMinSpd[matId] = tonumber(sCfg.roll.startAt) or 20
+                end
+            end
+        end
+        ctrlState._netCfg = {
+            debugHudMaster   = debugHudMaster,
+            debugRaysEnabled = debugRaysEnabled,
+            dbgWantCamber    = dbgWantCamber,
+            dbgWantCards     = dbgWantCards,
+            dbgWantWS        = dbgWantWS,
+            wantsApexSteer   = wantsApexSteer,
+            wantsLiveHud     = wantsLiveHud,
+            audioNetEnabled  = audioNetEnabled,
+            fxPartEnabled    = fxPartEnabled,
+            fxAnyEnabled     = fxAnyEnabled,
+            fxMinSkid        = fxMinSkid,
+            rollEffectMinSpd = rollEffectMinSpd,
+            profileNet       = (DEBUG_CFG.profileNet == true) or (pickVal(DEBUG_CFG.profileCPU, VEHICLE_CFG.ProfileCPU) == true),
+        }
+        ctrlState._profileCPU = (pickVal(DEBUG_CFG.profileCPU, VEHICLE_CFG.ProfileCPU) == true)
+        ctrlState._debugAxle = debugHudMaster and (pickVal(DEBUG_CFG.axleDebug, SUSPENSION_CFG.showAxleDebug) == true)
+        ctrlState._wantsWheelDbg = debugHudMaster and dbgTelemetryHUD and (
+            dbgTireDebug
+            or (pickVal(DEBUG_CFG.pacejkaGraph, TIRE_CFG.ShowPacejkaGraph) == true)
+            or (dbgTelemetry3D == true)
+            or dbgWantCamber
+            or dbgWantCards
+        )
+    end
+    ctrlState._forceAudioSync = true
+    ctrlState._forceStateSync = true
+    ctrlState._forceWheelDebug = true
+    ctrlState._forceAddonSync = true
+    hook.add("ClientInitialized", "Simcade_ClientInitSync", function()
+        ctrlState._forceAudioSync = true
+        ctrlState._forceStateSync = true
+        ctrlState._forceWheelDebug = true
+        ctrlState._forceAddonSync = true
+    end)
 
     local function getSimMass(physMass)
         local vm = VEHICLE_CFG.VirtualMassKG
@@ -567,6 +872,7 @@ function SimcadeCore.init(CONFIG)
         -- and ExtraFilter props never inflate suspension supportMass.
         local seen = { [Base] = true }
         local queue = { Base }
+        local parts = {}
         local total = 0
         while #queue > 0 do
             local cur = table.remove(queue, 1)
@@ -580,7 +886,11 @@ function SimcadeCore.init(CONFIG)
                                 and (not p.isMotionEnabled or p:isMotionEnabled())
                                 and (not p.isGravityEnabled or p:isGravityEnabled()))
                         if mobile then
-                            total = total + (p:getMass() or 0)
+                            local m = p:getMass() or 0
+                            total = total + m
+                            if m > 0 then
+                                parts[#parts + 1] = { ent = cur, phys = p, mass = m }
+                            end
                         end
                     end
                 end
@@ -605,6 +915,41 @@ function SimcadeCore.init(CONFIG)
             end
         end
         ctrlState._contraptionMass = total > 0 and total or nil
+        local totalYawI = 0
+        if total > 0 and #parts > 0 then
+            local upW = Base:localToWorldVector(resolvedLocalUp):getNormalized()
+            local cx, cy, cz = 0, 0, 0
+            local comList = {}
+            for i = 1, #parts do
+                local pt = parts[i]
+                local okC, mc = pcall(function() return pt.ent:localToWorld(pt.phys:getMassCenter()) end)
+                local wCom = (okC and mc) or pt.ent:getPos()
+                comList[i] = wCom
+                cx = cx + wCom.x * pt.mass
+                cy = cy + wCom.y * pt.mass
+                cz = cz + wCom.z * pt.mass
+            end
+            local invTot = 1 / total
+            local combCom = Vector(cx * invTot, cy * invTot, cz * invTot)
+            for i = 1, #parts do
+                local pt = parts[i]
+                local okI, iner = pcall(function() return pt.phys:getInertia() end)
+                local iOwn = 0
+                if okI and iner then
+                    local lu = pt.ent:worldToLocalVector(upW)
+                    local luLen = lu:getLength()
+                    if luLen > 1e-4 then
+                        lu = lu / luLen
+                        iOwn = math.max(0, iner.x * lu.x * lu.x + iner.y * lu.y * lu.y + iner.z * lu.z * lu.z)
+                    end
+                end
+                local r = (comList[i] - combCom) * IN_TO_M
+                local rDotU = r:dot(upW)
+                local rPerpSq = math.max(0, r:getLengthSqr() - rDotU * rDotU)
+                totalYawI = totalYawI + iOwn + pt.mass * rPerpSq
+            end
+        end
+        ctrlState._contraptionYawI = totalYawI > 0 and totalYawI or nil
     end
     ctrlState._refreshContraptionMass = refreshContraptionMass
 
@@ -1074,7 +1419,8 @@ function SimcadeCore.init(CONFIG)
         if code == 2 then
             local man = not physicsCar.manualBox
             physicsCar:setManual(man)
-            nextHudNetTime = 0
+            ctrlState._nextHudNetTime = 0
+            ctrlState._forceStateSync = true
             sendDriverPrint(drv, man and "Gearbox: MANUAL" or "Gearbox: AUTOMATIC")
         elseif code == 7 then
             if physicsCar.manualBox and physicsCar.resetGear then
@@ -1265,10 +1611,15 @@ function SimcadeCore.init(CONFIG)
             if not held then
                 local fdt = math.clamp(tickDt, 0.002, 0.05)
                 local curVel = Phys:getVelocity()
-                if cachedLiftForcePerSec and curVel:dot(cachedLiftForcePerSec) <= 15 * (ctrlState._cachedLiftLen or cachedLiftForcePerSec:getLength()) then
-                    local imp = cachedLiftForcePerSec * fdt
-                    Phys:applyForceCenter(imp)
-                    skippedLiftApplied = skippedLiftApplied + imp
+                if cachedLiftForcePerSec then
+                    local liftNorm = ctrlState._cachedGroundNorm
+                    local liftVel = liftNorm and curVel:dot(liftNorm)
+                        or (curVel:dot(cachedLiftForcePerSec) / max(1e-6, ctrlState._cachedLiftLen or cachedLiftForcePerSec:getLength()))
+                    if liftVel <= 20 then
+                        local imp = cachedLiftForcePerSec * fdt
+                        Phys:applyForceCenter(imp)
+                        skippedLiftApplied = skippedLiftApplied + imp
+                    end
                 end
                 if cachedRestForcePerSec and curVel:getLengthSqr() < (25 * 25) then
                     local rimp = cachedRestForcePerSec * fdt
@@ -1312,11 +1663,16 @@ function SimcadeCore.init(CONFIG)
         end
         ctrlState._baseWasFrozen = baseFrozen
         local isPhysgunHeld = (Base.isPlayerHolding and Base:isPlayerHolding()) and true or false
+        if ctrlState._baseWasHeld and not isPhysgunHeld then
+            ctrlState._refreshContraptionMass()
+        end
+        ctrlState._baseWasHeld = isPhysgunHeld
         if isPhysgunHeld then
             for _, w in ipairs(runtimeWheels) do w.restAnchor = nil end
             smoothedFwdAccel, smoothedLatAccel = 0, 0
             lastVelWorld = Phys:getVelocity()
             cachedLiftForcePerSec = nil
+            ctrlState._cachedGroundNorm = nil
             skippedLiftApplied = Vector(0, 0, 0)
             cachedRestForcePerSec = nil
             skippedRestApplied = Vector(0, 0, 0)
@@ -1339,6 +1695,9 @@ function SimcadeCore.init(CONFIG)
                 pcall(printConsole, "[Simcade] Could not connect the driver's HUD: " .. tostring(hudError))
             end
             camServerState.sendSeat(Driver, Pod, false, camServerState.camMode or 1)
+            ctrlState._forceStateSync = true
+            ctrlState._forceAudioSync = true
+            ctrlState._forceWheelDebug = true
             ctrlState._printDriverControls(Driver)
         elseif not hasDriver and lastHudDriver ~= nil then
             if isValid(lastHudDriver) and not camServerState.activePassengers[lastHudDriver] then
@@ -1466,6 +1825,10 @@ function SimcadeCore.init(CONFIG)
         local mph            = math.round(absVx * 3600 / 63360)
 
         local physMass = math.max(15, Phys:getMass() or 1200)
+        if ctrlState._lastBaseMass and math.abs(physMass - ctrlState._lastBaseMass) > 0.5 then
+            ctrlState._refreshContraptionMass()
+        end
+        ctrlState._lastBaseMass = physMass
         totalVehicleMass = physMass
         local simMass = getSimMass(physMass)
         local supportMass = math.max(physMass, ctrlState._contraptionMass or physMass)
@@ -1499,13 +1862,13 @@ function SimcadeCore.init(CONFIG)
         local wheelGrounds = ctrlState._wheelGrounds
         local wheelGroundSet = ctrlState._wheelGroundSet
         wheelGroundSet[0], wheelGroundSet[1], wheelGroundSet[2], wheelGroundSet[3] = nil, nil, nil, nil
-        local treadMinMass = max(35, physMass * 0.15)
+        local treadMinMass = 0
 
         local canPointContents = (trace.pointContents ~= nil and CONTENTS ~= nil and CONTENTS.WATER ~= nil and bit ~= nil and bit.band ~= nil)
         local canWaterTrace = (not canPointContents) and (MASK ~= nil and MASK.WATER ~= nil)
 
         local viewer = hasDriver and Driver or owner()
-        local resetWheelDebug = Base ~= ctrlState.debugBase or viewer ~= ctrlState.debugViewer
+        local resetWheelDebug = Base ~= ctrlState.debugBase or viewer ~= ctrlState.debugViewer or ctrlState._forceWheelDebug == true
         local firstDebugWheel = not resetWheelDebug and ctrlState.wheelPage <= #runtimeWheels and ctrlState.wheelPage or 1
         local debugCount = min(4, #runtimeWheels - firstDebugWheel + 1)
         for index = 1, #runtimeWheels do
@@ -1559,7 +1922,8 @@ function SimcadeCore.init(CONFIG)
             local tct0 = profOn and SimcadeSuspension._traceCount or 0
             traceMinMass = treadMinMass
             local tr, hitDist, rays = SimcadeSuspension.traceTread(w, mountPos, driverUp, axle,
-                maxRayDist, traceFilterFn, treadMinMass, SUSPENSION_CFG, debugRaysEnabled and nowTick >= nextWheelDebugNetTime
+                maxRayDist, traceFilterFn, treadMinMass, SUSPENSION_CFG, ctrlState._netCfg.debugRaysEnabled
+                    and (nowTick >= ctrlState._nextWheelDebugNetTime or ctrlState._forceWheelDebug or resetWheelDebug)
                     and index >= firstDebugWheel and index < firstDebugWheel + debugCount, wallPoint, wallNormal)
             if profOn then
                 prof._tTreadTick = prof._tTreadTick + (quotaUsed() - qt0)
@@ -1573,13 +1937,40 @@ function SimcadeCore.init(CONFIG)
             w.mountPos = mountPos
             w.inPlaneForcePos = comWorld + driverFwd * w.pos.x + driverRight * w.rightOffset
 
-            local hitNorm = tr and (tr.StartSolid and driverUp or tr.HitNormal) or driverUp
+            local hitNorm = driverUp
+            local contactPos
+            local recoveredGround = false
+            if tr then
+                if tr.StartSolid then
+                    local liftZ = radius * 2.0 + 4
+                    local rec = trace.line(mountPos + Vector(0, 0, liftZ), mountPos - Vector(0, 0, radius), traceFilterFn, MASK.SOLID)
+                    if rec and rec.Hit and not rec.StartSolid and rec.HitNormal.z > 0.55 and (rec.HitPos.z - mountPos.z) <= radius * 1.75 then
+                        if rec.HitNormal:dot(driverUp) > 0.25 then
+                            hitNorm = rec.HitNormal
+                            contactPos = rec.HitPos
+                            recoveredGround = true
+                        else
+                            -- Sideways/upside-down wheel buried in flat ground: not a valid coilover support.
+                            tr = nil
+                        end
+                    elseif driverUp.z <= 0.25 and not (w.wasGrounded and not w.startSolid and w.hitNormal and w.hitNormal.z <= 0.55) then
+                        tr = nil
+                    else
+                        hitNorm = driverUp.z > 0.25 and Vector(0, 0, 1) or driverUp
+                        contactPos = mountPos - driverUp * hitDist
+                    end
+                else
+                    hitNorm = tr.HitNormal
+                    contactPos = tr.HitPos
+                end
+            end
             local upAlign = max(0, hitNorm:dot(driverUp))
             if tr then
                 w.isGrounded = true
+                w.startSolid = tr.StartSolid == true
                 w.upAlign, w.hitNormal = upAlign, hitNorm
                 w.support = not tr.HitWorld and isValid(tr.Entity) and tr.Entity or nil
-                w.contactPos = tr.StartSolid and (mountPos - driverUp * hitDist) or tr.HitPos
+                w.contactPos = contactPos
                 w.prevHitZ = w.contactPos.z
                 w.matType = SimcadeTires.resolveMaterial(tr, TIRE_CFG)
                 local inWater = (tr.MatType == 83)
@@ -1597,11 +1988,17 @@ function SimcadeCore.init(CONFIG)
                 end
                 w.inWater = inWater
                 local bumpLim = max(4, axleSusp.bumpLimit or rideHeight)
-                local maxComp = tr.StartSolid and bumpLim or (bumpLim + radius * 0.5)
-                w.compIn = clamp((rideHeight + radius) - hitDist, -airTravel - extraReach, maxComp)
+                local maxComp = (tr.StartSolid and not recoveredGround) and bumpLim or (bumpLim + radius * 0.5)
+                if recoveredGround then
+                    local effDist = (mountPos - contactPos):dot(hitNorm) / max(0.35, upAlign)
+                    w.compIn = clamp((rideHeight + radius) - effDist, -airTravel - extraReach, maxComp)
+                else
+                    w.compIn = clamp((rideHeight + radius) - hitDist, -airTravel - extraReach, maxComp)
+                end
                 w.surfId = SimcadeVehiclePhysics.mapSurface(w.matType)
             else
                 w.isGrounded = false
+                w.startSolid = false
                 w.upAlign = 1
                 w.compIn = -airTravel
                 w.contactPos = mountPos - driverUp * maxRayDist
@@ -1861,11 +2258,26 @@ function SimcadeCore.init(CONFIG)
             if w.isGrounded then
                 local rel = w.mountPos - comWorld
                 local cornerVel = velWorld + angVelWorldRad:cross(rel)
-                w._cvz0     = cornerVel:dot(driverUp)
                 w._lx       = rel:dot(driverFwd)
                 w._ly       = rel:dot(driverRight)
-                w._liftDir = w.hitNormal
-                w._liftUp = w._liftDir:dot(driverUp)
+                local liftDir = w.hitNormal
+                if driverUp.z > 0.65 and liftDir.z < 0.85 and w.upAlign < 0.85 then
+                    -- Climbing a steep local obstacle (sloped block, curb chamfer, fallen cone) while the
+                    -- chassis is still level: clamp pushback tilt away from driverUp so the spring lifts
+                    -- over the obstacle instead of kicking backward with tan(60 deg) * 1.55g.
+                    -- Flat ground (hitNormal.z >= 0.85) and chassis-aligned hills/wallrides (upAlign >= 0.85)
+                    -- stay 100% unmodified.
+                    local tang = liftDir - driverUp * w.upAlign
+                    local tangLen = tang:getLength()
+                    if tangLen > 0.34 then
+                        local mask = clamp((0.85 - liftDir.z) / 0.15, 0, 1) * clamp((0.85 - w.upAlign) / 0.15, 0, 1)
+                        local tgtSin = tangLen + (0.34 - tangLen) * mask
+                        local tgtCos = sqrt(max(0, 1 - tgtSin * tgtSin))
+                        liftDir = (driverUp * tgtCos + tang * (tgtSin / tangLen)):getNormalized()
+                    end
+                end
+                w._liftDir = liftDir
+                w._liftUp = liftDir:dot(driverUp)
                 w._axleSusp = w.axleSusp or SimcadeSuspension.getAxleCfg(SUSPENSION_CFG, w.isFront)
                 local axle = w._axleSusp
                 local deflection = w.rideHeight * clamp(axle.restCompression or 0.45, 0.15, 0.85)
@@ -1876,9 +2288,17 @@ function SimcadeCore.init(CONFIG)
                 if w.supportVel then
                     patchVelocity = patchVelocity - w.supportVel
                 end
+                local cvUp = cornerVel:dot(driverUp)
+                if w.hitNormal.z > 0.94 and w.upAlign < 0.94 and velWorld.z < -15 then
+                    local cvNorm = patchVelocity:dot(w.hitNormal)
+                    if cvNorm < cvUp then cvUp = cvNorm end
+                end
+                w._cvz0 = cvUp
                 -- A switch from the curb top to the pavement changes spring travel
                 -- instantly. Only motion into the current surface drives the damper.
-                w._rate0 = -patchVelocity:dot(w.hitNormal) / w.upAlign
+                local rate0 = -patchVelocity:dot(w._liftDir) / max(0.55, w._liftUp)
+                if w.startSolid and rate0 < 0 then rate0 = 0 end
+                w._rate0 = rate0
                 w._subComp  = c0
                 w._subMaxC  = max(w.rideHeight or 24, (w._axleSusp and w._axleSusp.bumpLimit) or 24) + 2
                 w._subMinC  = min(c0, -(w.airTravel or 6))
@@ -1888,12 +2308,24 @@ function SimcadeCore.init(CONFIG)
             end
         end
 
-        -- A roll couple needs support on both sides of an axle. Once the inside
-        -- wheel lifts, its suspension cannot keep pushing the chassis over.
+        -- A roll couple needs support on both sides of an axle. Smoothly fade the
+        -- couple as the inside wheel unloads toward zero spring load / full droop
+        -- so a lightly loaded inside wheel cannot chatter on and off the raycast cutoff.
         for i = 1, #runtimeWheels do
             local w = runtimeWheels[i]
             local opposite = w.physicsIndex % 2 == 0 and w.physicsIndex + 1 or w.physicsIndex - 1
-            w._rollSide = w.isGrounded and groundedByIndex[opposite] and (w.isRightSide and 1 or -1) or 0
+            local opp = groundedByIndex[opposite]
+            if w.isGrounded and opp then
+                local wFloor = max(0, -(w.airTravel or 0))
+                local oFloor = max(0, -(opp.airTravel or 0))
+                local wRest = max(wFloor + 2, (w.rideHeight or 16) * clamp((w._axleSusp and w._axleSusp.restCompression) or 0.45, 0.15, 0.85))
+                local oRest = max(oFloor + 2, (opp.rideHeight or 16) * clamp((opp._axleSusp and opp._axleSusp.restCompression) or 0.45, 0.15, 0.85))
+                local wFade = clamp(((w.compIn or 0) - wFloor) / max(2.0, (wRest - wFloor) * 0.45), 0, 1)
+                local oFade = clamp(((opp.compIn or 0) - oFloor) / max(2.0, (oRest - oFloor) * 0.45), 0, 1)
+                w._rollSide = (w.isRightSide and 1 or -1) * min(wFade, oFade)
+            else
+                w._rollSide = 0
+            end
         end
 
         local canTransferRoll = not isPhysgunHeld and (absVx > 1.5 or abs(signedLatSpeed) > 1.5)
@@ -1962,6 +2394,8 @@ function SimcadeCore.init(CONFIG)
             local geoPitch = physMass * maxLx * maxLx * 0.4
             iRoll  = (iRoll and iRoll > 0) and clamp(iRoll, geoRoll * 0.05, geoRoll * 2.0) or geoRoll
             iPitch = (iPitch and iPitch > 0) and clamp(iPitch, geoPitch * 0.05, geoPitch * 2.0) or geoPitch
+            ctrlState._physIRoll = iRoll
+            ctrlState._subMaxLy  = maxLy
             -- Convert physical inertia to the same scale as the simulated spring forces.
             iRoll  = max(1, iRoll / supportScale)
             iPitch = max(1, iPitch / supportScale)
@@ -1979,6 +2413,20 @@ function SimcadeCore.init(CONFIG)
                 for i = 1, nSub do
                     local w = subWheels[i]
                     transferTr = transferTr + (w._rollSide * rollBias * avgCWSub * gFracSub) * w._ly
+                end
+            end
+            local hasLeftSub, hasRightSub = false, false
+            for i = 1, nSub do
+                if subWheels[i].isRightSide then hasRightSub = true else hasLeftSub = true end
+            end
+            local oneSidedSub = not (hasLeftSub and hasRightSub)
+            for i = 1, nSub do
+                local w = subWheels[i]
+                if oneSidedSub then
+                    local lim = abs(w._ly - staticY)
+                    w._rollArm = clamp(-(w.contactPos - comWorld):cross(w._liftDir):dot(driverFwd), -lim, lim)
+                else
+                    w._rollArm = w._liftUp * (w._ly - staticY)
                 end
             end
 
@@ -2035,8 +2483,14 @@ function SimcadeCore.init(CONFIG)
                             local bumpLimit = spec.bumpLimit
                             local springComp = compIn < bumpLimit and compIn or bumpLimit
                             local velComp = rate < -450 and -450 or (rate > 450 and 450 or rate)
-                            local effVel = velComp > 60 and (60 + (velComp - 60) * 0.20) or velComp
-                            if effVel > 140 then effVel = 140 end
+                            local effVel = velComp
+                            if effVel > 60 then
+                                effVel = 60 + (effVel - 60) * 0.20
+                                if effVel > 140 then effVel = 140 end
+                            elseif effVel < -150 then
+                                effVel = -150 + (effVel + 150) * 0.40
+                                if effVel < -240 then effVel = -240 end
+                            end
                             local helperPeak = spec.helperPeak
                             local helperForce = 0
                             local dampK
@@ -2117,7 +2571,7 @@ function SimcadeCore.init(CONFIG)
                     w._subImp = w._subImp + f * hSub
                     local fe = (f - (loadLeveling and w._staticSpring or 0)) * w._liftUp
                     Fz = Fz + fe
-                    TrSpring = TrSpring + f * w._liftUp * (w._ly - staticY)
+                    TrSpring = TrSpring + f * w._rollArm
                     TpSpring = TpSpring + fe * (w._lx - staticX)
                 end
                 if nSuspSub > 1 then
@@ -2157,12 +2611,13 @@ function SimcadeCore.init(CONFIG)
         for _, w in ipairs(runtimeWheels) do
             if w.isGrounded then
                 local virtForce = (w._subImp or 0) / dt
+                local suspTiltScale = clamp(((w._liftUp or w.upAlign or 1) - 0.25) / 0.22, 0, 1)
                 w.prevCompIn = w.compIn or 0
                 w.wasGrounded = true
-                w.suspImpulseVec = w._liftDir * (virtForce * dt)
-                w.normalLoad = math.max(0, w.suspImpulseVec:dot(w.hitNormal))
+                w.suspImpulseVec = w._liftDir * (virtForce * dt * suspTiltScale)
+                w.normalLoad = math.max(0, w.suspImpulseVec:dot(w._liftDir))
                 rawCornerLiftSum = rawCornerLiftSum + w.suspImpulseVec
-                avgGroundNorm = avgGroundNorm + w.hitNormal
+                avgGroundNorm = avgGroundNorm + w._liftDir
                 avgUpAlign = avgUpAlign + (w.upAlign or 1)
                 table.insert(groundedSuspWheels, w)
             else
@@ -2230,6 +2685,7 @@ function SimcadeCore.init(CONFIG)
         local slopeGravFix
         if not isPhysgunHeld then
             local centerImpulse
+            local suspRollTorqueImp = 0
             local nGndSusp = #groundedSuspWheels
             if nGndSusp > 0 then
                 -- Source Engine gravity (600 in/s^2 = 15.24 m/s^2) is 1.55x Earth gravity (9.81 m/s^2),
@@ -2241,8 +2697,8 @@ function SimcadeCore.init(CONFIG)
                     local hasSlopeFix = false
                     for i = 1, nGndSusp do
                         local w = groundedSuspWheels[i]
-                        local n = w.hitNormal
-                        if n and n.z > 0.55 and (1 - n.z * n.z) > 1e-6 then
+                        local n = w._liftDir or w.hitNormal
+                        if n and n.z > 0.34 and (1 - n.z * n.z) > 1e-6 then
                             local l = w.suspImpulseVec
                             local hx, hy = -l.x * supportScale, -l.y * supportScale
                             local hz = -(hx * n.x + hy * n.y) / n.z
@@ -2268,7 +2724,13 @@ function SimcadeCore.init(CONFIG)
                     skippedLiftApplied = Vector(0, 0, 0)
                 end
 
-                local maxDeltaImp = avgCornerWeight * dt * 6.0 + levelImpulse
+                local anyBottomed = false
+                for i = 1, nGndSusp do
+                    local w = groundedSuspWheels[i]
+                    local bumpLim = max(4, (w._axleSusp and w._axleSusp.bumpLimit) or w.rideHeight or 24)
+                    if (w.compIn or 0) > bumpLim * 0.85 then anyBottomed = true break end
+                end
+                local maxDeltaImp = avgCornerWeight * dt * (anyBottomed and 8.0 or 6.0) + levelImpulse
                 -- Apply differential suspension moments strictly along chassis-up (pitch & roll),
                 -- combined with pitch/roll load transfer at the exact same w.inPlaneForcePos point.
                 local sumLiftUp = rawCornerLiftSum:dot(driverUp)
@@ -2301,24 +2763,47 @@ function SimcadeCore.init(CONFIG)
                         combImp = combImp + (frontSign * pitchBias + w._rollSide * rollBias) * transferScale
                     end
                     if abs(combImp) > 1e-6 then
-                        Phys:applyForceOffset(driverUp * (combImp * supportScale), w.inPlaneForcePos)
+                        local scaledImp = combImp * supportScale
+                        Phys:applyForceOffset(driverUp * scaledImp, w.inPlaneForcePos)
+                        suspRollTorqueImp = suspRollTorqueImp + scaledImp * w.rightOffset
                     end
                 end
+                suspRollTorqueImp = SimcadeCore._applyContactBalanceCouple(Phys, Base, groundedSuspWheels, nGndSusp,
+                    comWorld, massCenterLocal, driverFwd, driverRight, driverUp, driverLeft,
+                    avgGroundNorm, supportScale, offsetScale, suspRollTorqueImp, absVx, signedLatSpeed,
+                    ctrlState._subMaxLy)
             end
 
             -- Convert simulated acceleration to an impulse on the supported chassis.
-            local gripTiltScale = (nGndSusp > 0) and clamp((avgUpAlign - 0.55) / 0.23, 0, 1) or 0
+            local gripTiltScale = (nGndSusp > 0) and clamp((avgUpAlign - 0.20) / 0.20, 0, 1) or 0
+            local rollTiltScale = (nGndSusp > 0) and clamp((avgUpAlign - 0.55) / 0.23, 0, 1) or 0
             if canTransferRoll then
                 -- Only the road-tangent lateral part of the tire impulse
                 -- contributes. Longitudinal force is handled by pitch transfer.
                 local rightDotNormal = driverRight:dot(avgGroundNorm)
-                local lateralScale = gripTiltScale * (1 - rightDotNormal * rightDotNormal)
+                local lateralScale = rollTiltScale * (1 - rightDotNormal * rightDotNormal)
                 ctrlState.corneringG = clamp(-physicsStep.dv_left_m * M_TO_IN * lateralScale / (dt * gravity), -2, 2)
             end
-            local totalGripImpulse = (driverFwd * (physicsStep.dv_fwd_m * M_TO_IN * driveMass)
-                + driverLeft * (physicsStep.dv_left_m * M_TO_IN * driveMass)) * gripTiltScale
+            local totalGripImpulse, roadLeftVec
             if nGndSusp > 0 and avgGroundNorm:getLengthSqr() > 0.01 then
-                totalGripImpulse = totalGripImpulse - avgGroundNorm * totalGripImpulse:dot(avgGroundNorm)
+                local roadLeft = avgGroundNorm:cross(driverFwd)
+                local rlLenSq = roadLeft:getLengthSqr()
+                if rlLenSq > 0.0001 then
+                    roadLeft = roadLeft / sqrt(rlLenSq)
+                    roadLeftVec = roadLeft
+                    local roadFwd = roadLeft:cross(avgGroundNorm)
+                    local fwdCos = max(0.35, driverFwd:dot(roadFwd))
+                    local leftCos = max(0.35, driverLeft:dot(roadLeft))
+                    totalGripImpulse = (roadFwd * (physicsStep.dv_fwd_m / fwdCos)
+                        + roadLeft * (physicsStep.dv_left_m / leftCos)) * (M_TO_IN * driveMass * gripTiltScale)
+                else
+                    totalGripImpulse = (driverFwd * (physicsStep.dv_fwd_m * M_TO_IN * driveMass)
+                        + driverLeft * (physicsStep.dv_left_m * M_TO_IN * driveMass)) * gripTiltScale
+                    totalGripImpulse = totalGripImpulse - avgGroundNorm * totalGripImpulse:dot(avgGroundNorm)
+                end
+            else
+                totalGripImpulse = (driverFwd * (physicsStep.dv_fwd_m * M_TO_IN * driveMass)
+                    + driverLeft * (physicsStep.dv_left_m * M_TO_IN * driveMass)) * gripTiltScale
             end
             local gripLenSq = totalGripImpulse:getLengthSqr()
             if gripLenSq > 0.001 then
@@ -2331,20 +2816,24 @@ function SimcadeCore.init(CONFIG)
                 local gFrac = nGndSusp / numWheels
                 local maxCachedLift = supportMass * gravity * 1.15
                 local liftLen = liftPerSec:getLength()
-                local clampedLift = (liftLen > maxCachedLift) and (liftPerSec * (maxCachedLift / liftLen)) or liftPerSec
                 if cachedLiftForcePerSec then
                     local blend = clamp(dt * 3.0, 0, 1)
-                    cachedLiftForcePerSec = cachedLiftForcePerSec + (clampedLift - cachedLiftForcePerSec) * blend
-                    ctrlState._cachedLiftLen = cachedLiftForcePerSec:getLength()
+                    local prevLen = ctrlState._cachedLiftLen or cachedLiftForcePerSec:getLength()
+                    local tgtLen = min(liftLen, maxCachedLift)
+                    local newLen = prevLen + (tgtLen - prevLen) * blend
+                    cachedLiftForcePerSec = (liftLen > 1e-4) and (liftPerSec * (newLen / liftLen)) or Vector(0, 0, 0)
+                    ctrlState._cachedLiftLen = newLen
                 else
                     local staticSupport = supportMass * gravity * gFrac * max(0, avgGroundNorm.z)
                     local initLen = min(staticSupport, liftLen)
                     cachedLiftForcePerSec = avgGroundNorm * initLen
                     ctrlState._cachedLiftLen = initLen
                 end
+                ctrlState._cachedGroundNorm = avgGroundNorm
             else
                 cachedLiftForcePerSec = nil
                 ctrlState._cachedLiftLen = 0
+                ctrlState._cachedGroundNorm = nil
                 skippedLiftApplied = Vector(0, 0, 0)
                 cachedRestForcePerSec = nil
                 skippedRestApplied = Vector(0, 0, 0)
@@ -2353,21 +2842,23 @@ function SimcadeCore.init(CONFIG)
             -- Angular damping + yaw delta
             local expFn = U.exp
             local angDrag = VEHICLE_CFG.angularDrag or Vector(3.6, 3.8, 3.4)
-            local rollPitchMult = (nGndSusp >= 3) and 0.55 or 0.15
+            local rollPitchMult = 0.15 + 0.40 * clamp(nGndSusp / numWheels, 0, 1)
             local rollRate = angVelLocal:dot(resolvedLocalFwd)
             local rollDamping = resolvedLocalFwd * (-rollRate * (1 - expFn(-angDrag.x * rollPitchMult * dt)))
             local dampPitch = -angVelLocal:dot(resolvedLocalRight) * (1.0 - expFn(-(angDrag.y * rollPitchMult) * dt))
             local deltaAngVel = rollDamping + resolvedLocalRight * dampPitch
 
-            if nGndSusp >= 3 and abs(steerInput) < 0.05 and rawHandbrake < 0.1 and (physicsStep.speed_ms or 0) * 3.6 > 8 then
+            if nGndSusp >= 3 and (abs(steerInput) < 0.05 or steerInput * angVelLocal:dot(resolvedLocalUp) < 0)
+                and rawHandbrake < 0.1 and (physicsStep.speed_ms or 0) * 3.6 > 8 then
                 local yawStabRate = (STEERING_CFG.yawStabilityAssist or 0.38) * 4.5
                 deltaAngVel.z = deltaAngVel.z - angVelLocal.z * (1.0 - expFn(-yawStabRate * dt))
             end
 
             local inPark = physicsCar.classicAuto and not physicsCar.manualBox and physicsCar.autoRange == 0
             local drivetrainOpen = inPark or clutchDown or (physicsCar.dt and physicsCar.dt.gear == 1) or rawHandbrake > 0.5
-            local canHold = groundedCount >= 2 and (drivetrainOpen or (rawThrottle < 0.05 and (physicsCar.drv.thr or 0) < 0.05))
+            local canHold = groundedCount >= 1 and (drivetrainOpen or (rawThrottle < 0.05 and (physicsCar.drv.thr or 0) < 0.05))
             local restYawImpulse = 0
+            local addRestVec
             local yawOrigin = useContactYaw and Base:localToWorld(massCenterLocal)
                 or (comWorld + driverFwd * ((physicsCar.comShiftX_m or 0) * M_TO_IN))
             if canHold then
@@ -2427,6 +2918,7 @@ function SimcadeCore.init(CONFIG)
                 if restImpulse:getLengthSqr() > 0 then
                     local fullRestImp = restImpulse * restScale
                     local addRest = hasStaticHold and (fullRestImp - skippedRestApplied) or fullRestImp
+                    addRestVec = addRest
                     centerImpulse = centerImpulse and (centerImpulse + addRest) or addRest
                 end
                 if skippedRestApplied.x ~= 0 or skippedRestApplied.y ~= 0 or skippedRestApplied.z ~= 0 then
@@ -2457,8 +2949,27 @@ function SimcadeCore.init(CONFIG)
                 local waterImp = -velWorld * (physMass * clamp(dampFrac, 0, 0.55))
                 centerImpulse = centerImpulse and (centerImpulse + waterImp) or waterImp
             end
+            local pivotLatImp, pivotPosVec, clearRest
+            if nGndSusp > 0 and gripTiltScale > 0 and roadLeftVec then
+                centerImpulse, totalGripImpulse, pivotLatImp, pivotPosVec, clearRest = SimcadeCore._solveContactLateralPivot(
+                    Base, groundedSuspWheels, nGndSusp, physicsCar, ctrlState, massCenterLocal,
+                    driverFwd, driverRight, avgGroundNorm, roadLeftVec, velWorld, angVelWorldRad,
+                    deltaAngVel, rollRate, suspRollTorqueImp, supportMass, supportScale, gripTiltScale,
+                    canTransferRoll, absVx, signedLatSpeed, centerImpulse, totalGripImpulse, addRestVec)
+                if clearRest then cachedRestForcePerSec = nil end
+                if (absVx > 60 or abs(signedLatSpeed) > 60) and SUSPENSION_CFG.rolloverEnabled == true then
+                    SimcadeCore._applyMooseRolloverCouple(Phys, Base, groundedSuspWheels, nGndSusp, physicsCar,
+                        simMass, comWorld, massCenterLocal, driverRight, driverUp, driverLeft,
+                        avgGroundNorm, avgUpAlign, roadLeftVec, totalGripImpulse, rawCornerLiftSum,
+                        supportMass, supportScale, gravity, dt, ctrlState._lastPivotAlpha,
+                        ctrlState._subMaxLy, SUSPENSION_CFG, ctrlState._weightShiftCfg)
+                end
+            end
             if centerImpulse then
                 Phys:applyForceCenter(centerImpulse)
+            end
+            if pivotLatImp then
+                Phys:applyForceOffset(pivotLatImp, pivotPosVec)
             end
             local inverseInertia = physicsCar.mode344 ~= 0 and physicsCar.Iinv2 or physicsCar.Iinv
             if useContactYaw then
@@ -2466,6 +2977,22 @@ function SimcadeCore.init(CONFIG)
                 -- the contact moment about that same point using the same scale.
                 local yawImpulse = (physicsStep.tireYawImpulse * gripTiltScale + restYawImpulse) * 1000 * driveScale
                 yawImpulse = yawImpulse + (comWorld - yawOrigin):cross(totalGripImpulse):dot(driverUp) * (IN_TO_M * IN_TO_M)
+                -- Cap raw contact yaw torque when the contraption's real VPhysics yaw inertia
+                -- is smaller than the solver's calibrated ground yaw inertia (Iinv2 * driveScale),
+                -- preventing small-Base cars from over-spinning or twitching at low speed.
+                local iSolYaw = (1000 / max(1e-6, inverseInertia[2])) * driveScale
+                local iPhysYaw = ctrlState._contraptionYawI
+                if not iPhysYaw or iPhysYaw <= 0 then
+                    local bInert = Phys.getInertia and Phys:getInertia() or nil
+                    if bInert then
+                        local u = resolvedLocalUp
+                        iPhysYaw = (bInert.x * u.x * u.x + bInert.y * u.y * u.y + bInert.z * u.z * u.z) * (supportMass / physMass)
+                    end
+                end
+                ctrlState._profIPhysYaw, ctrlState._profISolYaw = iPhysYaw or 0, iSolYaw
+                if iPhysYaw and iPhysYaw > 0 and iPhysYaw < iSolYaw then
+                    yawImpulse = yawImpulse * clamp(iPhysYaw / iSolYaw, 0.05, 1.0)
+                end
                 local spanM = physicsCar.c[69]
                 local lateralImpulse = driverLeft * (yawImpulse * M_TO_IN / spanM)
                 local arm = driverFwd * (0.5 * spanM * M_TO_IN)
@@ -2511,6 +3038,7 @@ function SimcadeCore.init(CONFIG)
             end
         else
             cachedLiftForcePerSec = nil
+            ctrlState._cachedGroundNorm = nil
             cachedRestForcePerSec = nil
             skippedRestApplied = Vector(0, 0, 0)
         end
@@ -2801,9 +3329,18 @@ function SimcadeCore.init(CONFIG)
         local function queue(name, share, due, send)
             jobs[#jobs + 1] = {name = name, share = share, due = due, send = send}
         end
+        local netProf
+        if ctrlState._netCfg.profileNet then
+            netProf = ctrlState._netProf
+            if not netProf then
+                netProf = { startClock = clock, nextPrint = clock + 1.5, total = 0, raw = 0, pkts = 0, by = {}, pby = {} }
+                ctrlState._netProf = netProf
+            end
+        end
         local function sendTelemetry(target, unreliable)
             local remaining = net.getBytesLeft()
-            local cost = math.max(0, beforeWrite - remaining) + 16
+            local rawCost = math.max(0, beforeWrite - remaining)
+            local cost = rawCost + 16
             lastCost = cost
             ctrlState.packetCosts[stream.name] = cost
             ctrlState.largestPacket = math.max(ctrlState.largestPacket or 0, cost)
@@ -2816,16 +3353,26 @@ function SimcadeCore.init(CONFIG)
             ctrlState.streamTraffic[stream.name] = (ctrlState.streamTraffic[stream.name] or 0) + cost
             totalTraffic = totalTraffic + cost
             ctrlState.netCredit = ctrlState.netCredit - cost
+            if netProf then
+                local sName = stream.name
+                netProf.total = netProf.total + cost
+                netProf.raw = netProf.raw + rawCost
+                netProf.pkts = netProf.pkts + 1
+                netProf.by[sName] = (netProf.by[sName] or 0) + rawCost
+                netProf.pby[sName] = (netProf.pby[sName] or 0) + 1
+            end
             return true
         end
 
         -- Broadcast add-on snapshots within the same byte budget as vehicle telemetry.
-        if aHost and next(aHost.ctx.syncedState) and now >= (ctrlState.nextAddonSync or 0) then
+        if aHost and next(aHost.ctx.syncedState) and (ctrlState._forceAddonSync or now >= (ctrlState.nextAddonSync or 0)) then
             queue("addons", 0.04, ctrlState.nextAddonSync or 0, function()
-                net.start("Simcade_AddonState")
+                net.start("sc_s")
                 net.writeTable(aHost.ctx.syncedState)
                 if not sendTelemetry(nil, true) then return false end
-                ctrlState.nextAddonSync = nextDeadline(ctrlState.nextAddonSync or 0, math.max(netInterval, 0.25))
+                ctrlState._forceAddonSync = false
+                local addonActive = ignRes.running or kmh > 0.5
+                ctrlState.nextAddonSync = nextDeadline(ctrlState.nextAddonSync or 0, addonActive and math.max(netInterval, 1.0) or math.max(netInterval, 4.0))
                 return true
             end)
         end
@@ -2836,7 +3383,7 @@ function SimcadeCore.init(CONFIG)
                     aHost.pendingEvents[name] = nil
                 else
                     queue("addonEvent", 0.10, ctrlState.nextAddonEvent or 0, function()
-                        net.start("Simcade_AddonEvent")
+                        net.start("sc_e")
                         net.writeString(name)
                         net.writeTable(event.data)
                         if not sendTelemetry(nil, true) then return false end
@@ -2849,22 +3396,35 @@ function SimcadeCore.init(CONFIG)
             end
         end
 
-        local hudTargets = {}
-        if VEHICLE_CFG.DriverPrediction and SimcadePrediction and hasDriver
-            and now >= (ctrlState.nextPrediction or 0) then
-            queue("prediction", 0.32, ctrlState.nextPrediction or 0, function()
+        local predAwake = ignRes.running or ignRes.cranking or kmh > 0.5
+            or rawThrottle > 0.05 or rawBrake > 0.05 or abs(steerInput or 0) > 0.05
+            or ctrlState.gearUp or ctrlState.gearDown
+        local predActive = hasDriver and predAwake
+            and not isPhysgunHeld and (not Phys.isMoveable or Phys:isMoveable())
+            and not ctrlState.parkingBrake and not ctrlState.autoHoldActive
+            and (wireInputs.EngineThrottle or 0) <= 0 and (wireInputs.EngineBrake or 0) <= 0
+            and (wireInputs.Handbrake or 0) <= 0 and (wireInputs.Clutch or 0) <= 0.5
+            and (wireInputs.GearUp or 0) <= 0 and (wireInputs.GearDown or 0) <= 0
+        if not hasDriver then
+            ctrlState._prevPredActive = false
+            ctrlState._prevPredDriver = nil
+        end
+        local needPredSend = predActive or (hasDriver and (ctrlState._prevPredActive == true or ctrlState._prevPredDriver ~= Driver))
+        if VEHICLE_CFG.DriverPrediction and SimcadePrediction and hasDriver and needPredSend
+            and (now >= (ctrlState.nextPrediction or 0) or (not predActive and ctrlState._prevPredActive == true)) then
+            local predInterval = math.max(netInterval, 0.10)
+            queue("prediction", 0.42, ctrlState.nextPrediction or 0, function()
                 if not SimcadePrediction.send(Driver, Base, Pod, physicsCar, comWorld, driverFwd, driverUp,
                     velWorld, angVelWorldRad, wheelGrounds, vphysLoadsKN, simMass, activeCompound, ignRes,
-                    not isPhysgunHeld and (not Phys.isMoveable or Phys:isMoveable()) and
-                        not ctrlState.parkingBrake and not ctrlState.autoHoldActive and
-                        (wireInputs.EngineThrottle or 0) <= 0 and (wireInputs.EngineBrake or 0) <= 0 and
-                        (wireInputs.Handbrake or 0) <= 0 and (wireInputs.Clutch or 0) <= 0.5 and
-                        (wireInputs.GearUp or 0) <= 0 and (wireInputs.GearDown or 0) <= 0,
-                    ctrlState.gearUp, ctrlState.gearDown, tRes.rpm or 0, comLocal, sendTelemetry) then return false end
-                ctrlState.nextPrediction = nextDeadline(ctrlState.nextPrediction or 0, netInterval)
+                    predActive, ctrlState.gearUp, ctrlState.gearDown, tRes.rpm or 0, comLocal, sendTelemetry) then return false end
+                ctrlState._prevPredActive = predActive
+                ctrlState._prevPredDriver = Driver
+                ctrlState.nextPrediction = nextDeadline(ctrlState.nextPrediction or 0, predInterval)
                 return true
             end)
         end
+
+        local hudTargets = {}
         local ownPly = owner and owner() or nil
         if isValid(ownPly) then hudTargets[1] = ownPly end
         if isValid(Driver) and Driver ~= ownPly then hudTargets[#hudTargets + 1] = Driver end
@@ -2881,157 +3441,290 @@ function SimcadeCore.init(CONFIG)
         local hornHeld = hasDriver and (ctrlState.hornHeld == true) or false
         local pHornChanged = (hornHeld ~= (ctrlState._lastSyncedHorn == true))
 
-        if (now >= nextAudioNetTime or pGear or pBov or pBump > 0 or pDroop > 0 or pHornChanged) then
-            queue("audio", 0.24, nextAudioNetTime, function()
-                local dominantMatType = 0
-                local skidMatType = 0
-                if groundedCount > 0 then
-                    local rollWeights = {}
-                    local skidWeights = {}
-                    local bestRoll, bestSkid = -1, 0
-                    dominantMatType = 67
-                    for _, w in ipairs(runtimeWheels) do
-                        if w.isGrounded then
-                            local mt = w.matType or 67
-                            local W = physicsCar.wheels[w.physicsIndex]
-                            local rimSpd = abs((W and W.w or 0) * (w.radius or 13))
-                            local rw = (rollWeights[mt] or 0) + 1.0 + rimSpd * 0.01
-                            rollWeights[mt] = rw
-                            if rw > bestRoll then
-                                bestRoll = rw
-                                dominantMatType = mt
-                            end
-                            local sk = w.lastTireRes and w.lastTireRes.skid or 0
-                            if sk > 0.02 then
-                                local sw = (skidWeights[mt] or 0) + sk
-                                skidWeights[mt] = sw
-                                if sw > bestSkid then
-                                    bestSkid = sw
-                                    skidMatType = mt
+        local netCfg = ctrlState._netCfg
+        if netCfg.audioNetEnabled then
+            local audioRedline = clamp(U.floor((physicsCar.c[125] or ENGINE_CFG.redlineRPM or 8000) + 0.5), 1000, 65535)
+            local audioEvent = pGear or pBov or pBump > 0 or pDroop > 0 or pHornChanged
+            local audioActive = ignRes.running or ignRes.cranking or kmh > 0.5 or maxSkidVal > 0.02 or hornHeld or audioEvent
+            local audioMetaChanged = (Base ~= ctrlState._lastAudioBase)
+                or (ctrlState.engineSoundEnt ~= ctrlState._lastAudioEngEnt)
+                or (audioRedline ~= ctrlState._lastAudioRedline)
+            local audioForce = (ctrlState._forceAudioSync == true) or audioMetaChanged
+            local audioSettling = (not audioActive) and (ctrlState._prevAudioActive == true)
+            if audioForce or audioEvent or audioSettling or (audioActive and now >= ctrlState._nextAudioNetTime) then
+                local audioInterval = math.max(netInterval, 0.10)
+                local sendAudioMeta = audioForce or (now >= (ctrlState._nextAudioMeta or 0))
+                local audioReliable = audioForce or audioEvent or audioSettling
+                queue("audio", 0.22, ctrlState._nextAudioNetTime, function()
+                    local dominantMatType = 0
+                    local skidMatType = 0
+                    if groundedCount > 0 then
+                        local rollWeights = {}
+                        local skidWeights = {}
+                        local bestRoll, bestSkid = -1, 0
+                        dominantMatType = 67
+                        for _, w in ipairs(runtimeWheels) do
+                            if w.isGrounded then
+                                local mt = w.matType or 67
+                                local W = physicsCar.wheels[w.physicsIndex]
+                                local rimSpd = abs((W and W.w or 0) * (w.radius or 13))
+                                local rw = (rollWeights[mt] or 0) + 1.0 + rimSpd * 0.01
+                                rollWeights[mt] = rw
+                                if rw > bestRoll then
+                                    bestRoll = rw
+                                    dominantMatType = mt
+                                end
+                                local sk = w.lastTireRes and w.lastTireRes.skid or 0
+                                if sk > 0.02 then
+                                    local sw = (skidWeights[mt] or 0) + sk
+                                    skidWeights[mt] = sw
+                                    if sw > bestSkid then
+                                        bestSkid = sw
+                                        skidMatType = mt
+                                    end
                                 end
                             end
                         end
+                        if skidMatType == 0 then skidMatType = dominantMatType end
                     end
-                    if skidMatType == 0 then skidMatType = dominantMatType end
-                end
-                local fl = U.floor
-                net.start("Simcade_AudioSync")
-                net.writeEntity(Base)
-                net.writeUInt(clamp(fl(displayRPM + 0.5), 0, 65535), 16)
-                net.writeUInt(clamp(fl((physicsCar.c[125] or ENGINE_CFG.redlineRPM or 8000) + 0.5), 1000, 65535), 16)
-                net.writeUInt(clamp(fl((physicsStep.throttle or 0) * 255 + 0.5), 0, 255), 8)
-                net.writeInt(clamp(fl(liveBoostPSI * 10 + 0.5), -32000, 32000), 16)
-                net.writeUInt(clamp(fl(maxSkidVal * 170 + 0.5), 0, 255), 8)
-                net.writeUInt(clamp(fl(kmh + 0.5), 0, 65535), 16)
-                net.writeBool(ignRes.cranking and true or false)
-                net.writeBool(ignRes.running and true or false)
-                net.writeBool(pGear)
-                net.writeString(physicsStep.gearName)
-                net.writeBool(pBov)
-                net.writeUInt(clamp(fl(pBump * 15 + 0.5), 0, 15), 4)
-                net.writeUInt(clamp(fl(pDroop * 15 + 0.5), 0, 15), 4)
-                net.writeUInt(clamp(dominantMatType, 0, 255), 8)
-                local hasEngSoundEnt = isValid(ctrlState.engineSoundEnt)
-                net.writeBool(hasEngSoundEnt)
-                if hasEngSoundEnt then net.writeEntity(ctrlState.engineSoundEnt) end
-                net.writeBool(hornHeld)
-                net.writeUInt(clamp(skidMatType, 0, 255), 8)
-                if not sendTelemetry() then return false end
-                nextAudioNetTime = nextDeadline(nextAudioNetTime, (ignRes.running or ignRes.cranking or kmh > 1 or hornHeld) and netInterval or math.max(netInterval, 0.30))
-                ctrlState._pendingSuspBump = 0
-                ctrlState._pendingSuspDroop = 0
-                ctrlState._pendingGearChanged = false
-                ctrlState._pendingBovTrigger = false
-                ctrlState._lastSyncedHorn = hornHeld
-                return true
-            end)
+                    local fl = U.floor
+                    local hasBoost = abs(liveBoostPSI) >= 0.1
+                    local hasSusp = (pBump > 0 or pDroop > 0)
+                    local hasSkidSurf = (skidMatType ~= dominantMatType)
+                    local gearNameStr = physicsStep.gearName or "1"
+                    local hasGear = pGear or sendAudioMeta or (gearNameStr ~= ctrlState._lastSyncedAudioGear)
+                    net.start("sc_a")
+                    net.writeEntity(Base)
+                    net.writeUInt(clamp(fl(displayRPM + 0.5), 0, 65535), 16)
+                    net.writeUInt(clamp(fl((physicsStep.throttle or 0) * 255 + 0.5), 0, 255), 8)
+                    net.writeUInt(clamp(fl(maxSkidVal * 170 + 0.5), 0, 255), 8)
+                    net.writeUInt(clamp(fl(kmh + 0.5), 0, 65535), 16)
+                    net.writeBool(ignRes.cranking and true or false)
+                    net.writeBool(ignRes.running and true or false)
+                    net.writeBool(pGear)
+                    net.writeBool(pBov)
+                    net.writeBool(hornHeld)
+                    net.writeUInt(clamp(dominantMatType, 0, 255), 8)
+                    net.writeBool(hasBoost)
+                    if hasBoost then net.writeInt(clamp(fl(liveBoostPSI * 10 + 0.5), -32000, 32000), 16) end
+                    net.writeBool(hasSusp)
+                    if hasSusp then
+                        net.writeUInt(clamp(fl(pBump * 15 + 0.5), 0, 15), 4)
+                        net.writeUInt(clamp(fl(pDroop * 15 + 0.5), 0, 15), 4)
+                    end
+                    net.writeBool(hasSkidSurf)
+                    if hasSkidSurf then net.writeUInt(clamp(skidMatType, 0, 255), 8) end
+                    net.writeBool(hasGear)
+                    if hasGear then net.writeString(gearNameStr) end
+                    net.writeBool(sendAudioMeta)
+                    if sendAudioMeta then
+                        net.writeUInt(audioRedline, 16)
+                        local hasEngSoundEnt = isValid(ctrlState.engineSoundEnt)
+                        net.writeBool(hasEngSoundEnt)
+                        if hasEngSoundEnt then net.writeEntity(ctrlState.engineSoundEnt) end
+                    end
+                    if not sendTelemetry(nil, not audioReliable) then return false end
+                    ctrlState._nextAudioNetTime = nextDeadline(ctrlState._nextAudioNetTime, audioInterval)
+                    ctrlState._forceAudioSync = false
+                    ctrlState._prevAudioActive = audioActive
+                    ctrlState._lastAudioBase = Base
+                    ctrlState._lastAudioEngEnt = ctrlState.engineSoundEnt
+                    ctrlState._lastAudioRedline = audioRedline
+                    if sendAudioMeta then ctrlState._nextAudioMeta = now + 3.0 end
+                    if hasGear then ctrlState._lastSyncedAudioGear = gearNameStr end
+                    ctrlState._pendingSuspBump = 0
+                    ctrlState._pendingSuspDroop = 0
+                    ctrlState._pendingGearChanged = false
+                    ctrlState._pendingBovTrigger = false
+                    ctrlState._lastSyncedHorn = hornHeld
+                    return true
+                end)
+            end
         end
 
-        if #hudTargets > 0 and now >= nextHudNetTime then
-            queue("hud", 0.10, nextHudNetTime, function()
-                local wsDbg = physicsCar.weightShiftDebug or {}
-                net.start("Simcade_StateSync")
-                net.writeEntity(Base)
-                net.writeBool(physicsCar.manualBox and true or false)
-                net.writeString(physicsStep.gearName or "1")
-                net.writeFloat(displayRPM)
-                net.writeFloat(physicsCar.c[126] or ENGINE_CFG.redlineRPM or 7600)
-                net.writeFloat(kmh)
-                net.writeString(activeCompound)
-                local isHalfThr = halfThrottleActive
-                if physicsCar.drv.reversing and not physicsCar.manualBox and (not physicsCar.classicAuto or physicsCar.reverseWSonReverse) then
-                    isHalfThr = ctrl.reverseHalfThrottleActive
+        if #hudTargets > 0 then
+            local wantsLiveHud = netCfg.wantsLiveHud
+            local wantsApexSteer = netCfg.wantsApexSteer
+            local debugHudMaster = netCfg.debugHudMaster
+            local hudBindChanged = (Base ~= ctrlState._lastHudBase) or (Pod ~= ctrlState._lastHudPod)
+                or ((physicsCar.manualBox == true) ~= ctrlState._lastHudManual)
+                or ((ignRes.mode or 3) ~= ctrlState._lastHudIgnMode)
+                or ((ignRes.running == true) ~= ctrlState._lastHudRunning)
+            local hudForce = (ctrlState._forceStateSync == true) or hudBindChanged
+            local hudActive = wantsLiveHud and (
+                kmh > 0.5 or rawThrottle > 0.05 or rawBrake > 0.05 or ignRes.cranking or ignRes.running
+                or (wantsApexSteer and abs(steerInput or 0) > 0.005)
+            )
+            local hudSettling = wantsLiveHud and (not hudActive) and (ctrlState._prevHudActive == true)
+            local sendLiveHud = wantsLiveHud and (hudForce or hudSettling or (hudActive and now >= ctrlState._nextHudNetTime))
+            local sendBindOnly = (not wantsLiveHud) and hudForce
+            if sendLiveHud or sendBindOnly then
+                local stateTargets
+                if sendBindOnly or hudForce or debugHudMaster then
+                    stateTargets = hudTargets
+                elseif hasDriver then
+                    stateTargets = Driver
                 end
-                isHalfThr = isHalfThr and physicsCar.drv.thr > 0
-                net.writeBool(isHalfThr)
-                net.writeBool(clutchDown and true or false)
-                net.writeUInt(ignRes.mode or 3, 2)
-                net.writeBool(ignRes.running and true or false)
-                net.writeFloat(steerInput or 0)
-                local hasPod = isValid(Pod)
-                net.writeBool(hasPod)
-                if hasPod then net.writeEntity(Pod) end
-                net.writeBool(wsDbg.enabled ~= false)
-                net.writeFloat(wsDbg.frontPct or 50)
-                net.writeFloat(wsDbg.leftPct or 50)
-                net.writeFloat(wsDbg.fwdG or 0)
-                net.writeFloat(wsDbg.latG or 0)
-                net.writeFloat(wsDbg.vertMult or 1.0)
-                net.writeUInt(math.round(masterClutch * 255), 8)
-                if not sendTelemetry(hudTargets, true) then return false end
-                nextHudNetTime = nextDeadline(nextHudNetTime, (kmh > 1 or rawThrottle > 0.05 or rawBrake > 0.05 or ignRes.cranking) and netInterval or math.max(netInterval, 0.25))
-                return true
-            end)
+                if stateTargets then
+                    local driverPredicted = VEHICLE_CFG.DriverPrediction and SimcadePrediction and predActive and not netCfg.dbgWantWS and not wantsApexSteer
+                    local hudInterval = driverPredicted and math.max(netInterval, 0.30) or math.max(netInterval, 0.10)
+                    local fullTelemetry = sendLiveHud
+                    local stateReliable = sendBindOnly or hudForce or hudSettling
+                    queue("hud", 0.08, ctrlState._nextHudNetTime, function()
+                        local fl = U.floor
+                        local hasPod = isValid(Pod)
+                        net.start("sc_h")
+                        net.writeEntity(Base)
+                        net.writeBool(hasPod)
+                        if hasPod then net.writeEntity(Pod) end
+                        net.writeBool(fullTelemetry)
+                        net.writeBool(physicsCar.manualBox and true or false)
+                        net.writeUInt(ignRes.mode or 3, 2)
+                        net.writeBool(ignRes.running and true or false)
+                        local wroteCompound = false
+                        if fullTelemetry then
+                            local isHalfThr = halfThrottleActive
+                            if physicsCar.drv.reversing and not physicsCar.manualBox and (not physicsCar.classicAuto or physicsCar.reverseWSonReverse) then
+                                isHalfThr = ctrl.reverseHalfThrottleActive
+                            end
+                            isHalfThr = isHalfThr and physicsCar.drv.thr > 0
+                            net.writeString(physicsStep.gearName or "1")
+                            net.writeUInt(clamp(fl(displayRPM + 0.5), 0, 65535), 16)
+                            net.writeUInt(clamp(fl((physicsCar.c[126] or ENGINE_CFG.redlineRPM or 7600) + 0.5), 1000, 65535), 16)
+                            net.writeUInt(clamp(fl(kmh * 10 + 0.5), 0, 65535), 16)
+                            net.writeBool(isHalfThr)
+                            net.writeBool(clutchDown and true or false)
+                            net.writeUInt(math.round(masterClutch * 255), 8)
+                            net.writeBool(wantsApexSteer)
+                            if wantsApexSteer then
+                                net.writeInt(clamp(fl((steerInput or 0) * 1000 + 0.5), -2047, 2047), 12)
+                            end
+                            wroteCompound = debugHudMaster and (hudForce or activeCompound ~= ctrlState._lastHudCompound)
+                            net.writeBool(wroteCompound)
+                            if wroteCompound then net.writeString(activeCompound) end
+                            local dbgWantWS = netCfg.dbgWantWS
+                            net.writeBool(dbgWantWS)
+                            if dbgWantWS then
+                                local wsDbg = physicsCar.weightShiftDebug or {}
+                                net.writeBool(wsDbg.enabled ~= false)
+                                net.writeUInt(clamp(fl((wsDbg.frontPct or 50) * 10 + 0.5), 0, 1000), 10)
+                                net.writeUInt(clamp(fl((wsDbg.leftPct or 50) * 10 + 0.5), 0, 1000), 10)
+                                net.writeInt(clamp(fl((wsDbg.fwdG or 0) * 100 + 0.5), -2047, 2047), 12)
+                                net.writeInt(clamp(fl((wsDbg.latG or 0) * 100 + 0.5), -2047, 2047), 12)
+                                net.writeUInt(clamp(fl((wsDbg.vertMult or 1.0) * 100 + 0.5), 0, 1023), 10)
+                            end
+                        end
+                        if not sendTelemetry(stateTargets, not stateReliable) then return false end
+                        ctrlState._forceStateSync = false
+                        ctrlState._prevHudActive = hudActive
+                        ctrlState._lastHudBase = Base
+                        ctrlState._lastHudPod = Pod
+                        ctrlState._lastHudManual = (physicsCar.manualBox == true)
+                        ctrlState._lastHudIgnMode = ignRes.mode or 3
+                        ctrlState._lastHudRunning = (ignRes.running == true)
+                        if wroteCompound then ctrlState._lastHudCompound = activeCompound end
+                        ctrlState._nextHudNetTime = nextDeadline(ctrlState._nextHudNetTime, hudInterval)
+                        return true
+                    end)
+                end
+            end
         end
 
-        local shouldSendFx = anySlipping or maxSkidVal > 0.10 or (kmh > 3 and groundedCount > 0)
-        local fxInterval = shouldSendFx and netInterval or math.max(netInterval, 0.75)
-        if shouldSendFx ~= prevHadTireFx or now >= nextFxNetTime then
-            queue("fx", 0.22, nextFxNetTime, function()
-                local first = ctrlState.fxPage <= #runtimeWheels and ctrlState.fxPage or 1
-                local sendCount = math.min(#runtimeWheels - first + 1, 8)
-                net.start("Simcade_TireEffects")
-                writeDirection(driverFwd)
-                writeDirection(driverUp)
-                net.writeUInt(first, 32)
-                net.writeUInt(sendCount, 4)
-                local fl = U.floor
-                for i = first, first + sendCount - 1 do
-                    local w = runtimeWheels[i]
-                    local W = physicsCar.wheels[w.physicsIndex]
-                    local trRes = w.lastTireRes or {}
-                    local rimSpeedUPS = abs((W and W.w or 0) * (w.radius or 13))
-                    net.writeVector(w.contactPos or Vector())
-                    writeDirection(w.hitNormal or driverUp)
-                    net.writeUInt(clamp(fl((trRes.skid or 0) * 170 + 0.5), 0, 255), 8)
-                    net.writeUInt(clamp(w.isGrounded and (w.matType or 67) or 0, 0, 255), 8)
-                    net.writeUInt(clamp(fl(rimSpeedUPS + 0.5), 0, 65535), 16)
-                    net.writeBool(w.isGrounded and true or false)
-                    net.writeUInt(clamp(fl((w.width or 9) + 0.5), 1, 255), 8)
-                    net.writeBool(w.isFront == false)
+        if netCfg.fxAnyEnabled then
+            local shouldSendFx = false
+            local wheelFxActive = ctrlState._wheelFxActive
+            if not wheelFxActive then wheelFxActive = {}; ctrlState._wheelFxActive = wheelFxActive end
+            local fxMinSkid = netCfg.fxMinSkid
+            local fxPartEnabled = netCfg.fxPartEnabled
+            local rollEffectMinSpd = netCfg.rollEffectMinSpd
+            for i = 1, #runtimeWheels do
+                local w = runtimeWheels[i]
+                local activeW = false
+                if w.isGrounded then
+                    local trRes = w.lastTireRes
+                    local sk = trRes and trRes.skid or 0
+                    if sk >= fxMinSkid then
+                        activeW = true
+                    elseif fxPartEnabled then
+                        local mt = w.matType or 67
+                        local minRoll = rollEffectMinSpd[mt]
+                        if minRoll then
+                            local W = physicsCar.wheels[w.physicsIndex]
+                            local rimSpeedUPS = abs((W and W.w or 0) * (w.radius or 13))
+                            if rimSpeedUPS >= minRoll then activeW = true end
+                        end
+                    end
                 end
-                if not sendTelemetry(nil, true) then return false end
-                ctrlState.fxPage = first + sendCount
-                prevHadTireFx = shouldSendFx
-                nextFxNetTime = nextDeadline(nextFxNetTime, fxInterval)
-                return true
-            end)
+                wheelFxActive[i] = activeW
+                if activeW then shouldSendFx = true end
+            end
+            local prevHadTireFx = ctrlState._prevHadTireFx == true
+            local fxSettling = (not shouldSendFx) and prevHadTireFx
+            if fxSettling or (shouldSendFx and (not prevHadTireFx or now >= ctrlState._nextFxNetTime)) then
+                local fxInterval = math.max(netInterval, 0.10)
+                queue("fx", 0.20, ctrlState._nextFxNetTime, function()
+                    local first = (not fxSettling and ctrlState.fxPage <= #runtimeWheels) and ctrlState.fxPage or 1
+                    local sendCount = math.min(#runtimeWheels - first + 1, 8)
+                    net.start("sc_f")
+                    writeDirection(driverFwd)
+                    writeDirection(driverUp)
+                    net.writeUInt(clamp(first, 1, 255), 8)
+                    net.writeUInt(sendCount, 4)
+                    local fl = U.floor
+                    for i = first, first + sendCount - 1 do
+                        local w = runtimeWheels[i]
+                        local isAct = wheelFxActive[i] == true
+                        net.writeBool(isAct)
+                        if isAct then
+                            local W = physicsCar.wheels[w.physicsIndex]
+                            local trRes = w.lastTireRes or {}
+                            local rimSpeedUPS = abs((W and W.w or 0) * (w.radius or 13))
+                            net.writeVector(w.contactPos or Vector())
+                            writeDirection(w.hitNormal or driverUp)
+                            net.writeUInt(clamp(fl((trRes.skid or 0) * 170 + 0.5), 0, 255), 8)
+                            net.writeUInt(clamp(w.isGrounded and (w.matType or 67) or 0, 0, 255), 8)
+                            net.writeUInt(clamp(fl(rimSpeedUPS + 0.5), 0, 65535), 16)
+                            net.writeBool(w.isGrounded and true or false)
+                            net.writeUInt(clamp(fl((w.width or 9) + 0.5), 1, 255), 8)
+                            net.writeBool(w.isFront == false)
+                        else
+                            net.writeBool(w.isFront == false)
+                        end
+                    end
+                    if not sendTelemetry(nil, not fxSettling) then return false end
+                    ctrlState.fxPage = fxSettling and 1 or (first + sendCount)
+                    ctrlState._prevHadTireFx = shouldSendFx
+                    ctrlState._nextFxNetTime = nextDeadline(ctrlState._nextFxNetTime, fxInterval)
+                    return true
+                end)
+            end
         end
 
-        if #hudTargets > 0 and debugHudMaster and (ctrlState._wantsWheelDbg or ctrlState._debugAxle or debugRaysEnabled) and now >= nextWheelDebugNetTime then
-            queue("wheel", 0.08, nextWheelDebugNetTime, function()
+        if #hudTargets > 0 and netCfg.debugHudMaster and (ctrlState._wantsWheelDbg or ctrlState._debugAxle or netCfg.debugRaysEnabled)
+            and (ctrlState._forceWheelDebug or resetWheelDebug or now >= ctrlState._nextWheelDebugNetTime) then
+            local debugInterval = math.max(netInterval, 0.10)
+            local debugRaysEnabled = netCfg.debugRaysEnabled
+            local dbgWantCards = netCfg.dbgWantCards
+            local dbgWantCamber = netCfg.dbgWantCamber
+            queue("wheel", 0.08, ctrlState._nextWheelDebugNetTime, function()
                 local first, sendCount = firstDebugWheel, debugCount
-                local full = resetWheelDebug or now >= (ctrlState.wheelKeyframes[first] or 0)
+                local forceDbg = ctrlState._forceWheelDebug == true
+                local full = resetWheelDebug or forceDbg or (ctrlState.wheelBaselines[first] == nil)
                 local pending = {}
-                net.start("Simcade_WheelDebug")
+                local pageChanged = false
+                net.start("sc_w")
                 net.writeEntity(Base)
-                writeDirection(resolvedLocalFwd)
-                writeDirection(resolvedLocalRight)
-                net.writeVector(comLocal)
                 net.writeBool(debugRaysEnabled)
-                net.writeBool(resetWheelDebug)
+                net.writeBool(resetWheelDebug or forceDbg)
                 net.writeBool(full)
-                net.writeUInt(first, 32)
+                net.writeBool(dbgWantCards)
+                net.writeBool(dbgWantCamber)
+                if full then
+                    writeDirection(resolvedLocalFwd)
+                    writeDirection(resolvedLocalRight)
+                    net.writeVector(comLocal)
+                end
+                net.writeUInt(clamp(first, 1, 255), 8)
                 net.writeUInt(sendCount, 4)
                 for i = first, first + sendCount - 1 do
                     local io, values = SimcadeHUD.wheelFields(not full and ctrlState.wheelBaselines[i], true)
@@ -3052,12 +3745,16 @@ function SimcadeCore.init(CONFIG)
                     io.bool(grounded)
                     io.uint(math.clamp(math.round((grounded and (W and W.effectiveLoadKN or W and W.load or 0) or 0) * 100), 0, 65000), 16)
                     io.int(math.clamp(math.round(math.deg(grounded and W and W.roadCamberRad or 0) * 100), -9000, 9000), 16)
-                    io.float(math.round((grounded and W and W.camberFy or 0) * 100) / 100)
-                    io.float(math.round((grounded and W and W.Fy or 0) * 100) / 100)
+                    if dbgWantCards then
+                        io.int(math.clamp(math.round((grounded and W and W.camberFy or 0) * 100), -32767, 32767), 16)
+                        io.int(math.clamp(math.round((grounded and W and W.Fy or 0) * 100), -32767, 32767), 16)
+                    end
                     io.bool(w.isRightSide)
-                    local axleLocal = W and W.axleX and (resolvedLocalFwd * W.axleX - resolvedLocalRight * W.axleY + resolvedLocalUp * W.axleZ) or -resolvedLocalRight
-                    io.direction(axleLocal)
-                    io.direction(Base:worldToLocalVector(w.hitNormal or driverUp))
+                    if dbgWantCamber then
+                        local axleLocal = W and W.axleX and (resolvedLocalFwd * W.axleX - resolvedLocalRight * W.axleY + resolvedLocalUp * W.axleZ) or -resolvedLocalRight
+                        io.direction(axleLocal)
+                        io.direction(Base:worldToLocalVector(w.hitNormal or driverUp))
+                    end
                     local showSeat = ctrlState._debugAxle and w.beamMate ~= nil
                     io.bool(showSeat == true)
                     if showSeat then
@@ -3065,9 +3762,9 @@ function SimcadeCore.init(CONFIG)
                         io.uint(math.round(w.seatNear * 255), 8)
                     end
                     if debugRaysEnabled then
-                        local rays = w.debugRays
+                        local rays = w.debugRays or {}
                         io.point(Base:worldToLocal(w.mountPos))
-                        io.direction(w.debugAxle)
+                        io.direction(w.debugAxle or -resolvedLocalRight)
                         io.bool(#rays > 1)
                         for _, ray in ipairs(rays) do
                             io.uint(ray.skipped and 3 or ray.selected and 2 or ray.hit and 1 or 0, 2)
@@ -3076,13 +3773,20 @@ function SimcadeCore.init(CONFIG)
                             end
                         end
                     end
+                    if io.changed() then pageChanged = true end
+                end
+                if not full and not pageChanged then
+                    net.abort()
+                    ctrlState.wheelPage = first + sendCount
+                    ctrlState._nextWheelDebugNetTime = now + debugInterval
+                    return false
                 end
                 if not sendTelemetry(hudTargets, false) then return false end
-                if resetWheelDebug then ctrlState.wheelBaselines, ctrlState.wheelKeyframes = {}, {} end
-                if full then ctrlState.wheelKeyframes[first] = now + 5 end
+                if resetWheelDebug or forceDbg then ctrlState.wheelBaselines, ctrlState.wheelKeyframes = {}, {} end
+                ctrlState._forceWheelDebug = false
                 for i, values in pairs(pending) do ctrlState.wheelBaselines[i] = values end
                 ctrlState.wheelPage, ctrlState.debugBase, ctrlState.debugViewer = first + sendCount, Base, viewer
-                nextWheelDebugNetTime = nextDeadline(nextWheelDebugNetTime, netInterval)
+                ctrlState._nextWheelDebugNetTime = nextDeadline(ctrlState._nextWheelDebugNetTime, debugInterval)
                 return true
             end)
         end
@@ -3096,6 +3800,29 @@ function SimcadeCore.init(CONFIG)
             local reserve = job.name ~= "audio" and (ctrlState.packetCosts.audio or 64) or 0
             local estimate = ctrlState.packetCosts[job.name] or 0
             if estimate + reserve <= math.min(ctrlState.netCredit, beforeWrite) then job.send() end
+        end
+        if netProf and clock >= netProf.nextPrint then
+            local span = math.max(0.1, clock - netProf.startClock)
+            local invSpan = 1 / span
+            local by, pby = netProf.by, netProf.pby
+            local bytesLeftNow = net.getBytesLeft and math.round(net.getBytesLeft()) or -1
+            pcall(print, string.format(
+                "[Simcade Net] wire=%dB/s (paced=%dB/s, %dpkt/s) | pred=%d(%d) audio=%d(%d) hud=%d(%d) fx=%d(%d) wheel=%d(%d) addons=%d(%d) | netLeft=%dB cap=%dB/s",
+                math.round(netProf.raw * invSpan), math.round(netProf.total * invSpan), math.round(netProf.pkts * invSpan),
+                math.round((by.prediction or 0) * invSpan), math.round((pby.prediction or 0) * invSpan),
+                math.round((by.audio or 0) * invSpan), math.round((pby.audio or 0) * invSpan),
+                math.round((by.hud or 0) * invSpan), math.round((pby.hud or 0) * invSpan),
+                math.round((by.fx or 0) * invSpan), math.round((pby.fx or 0) * invSpan),
+                math.round((by.wheel or 0) * invSpan), math.round((pby.wheel or 0) * invSpan),
+                math.round(((by.addons or 0) + (by.addonEvent or 0)) * invSpan),
+                math.round(((pby.addons or 0) + (pby.addonEvent or 0)) * invSpan),
+                bytesLeftNow, math.round(bytesPerSecond)
+            ))
+            netProf.startClock = clock
+            netProf.nextPrint = clock + 1.5
+            netProf.total, netProf.raw, netProf.pkts = 0, 0, 0
+            U.clearTable(by)
+            U.clearTable(pby)
         end
         if profOn then
             local qEnd = quotaUsed()
@@ -3120,7 +3847,7 @@ function SimcadeCore.init(CONFIG)
                 local us = 1000000 / s
                 local qAvg = quotaAverage and math.round(quotaAverage() * 1000000) or 0
                 pcall(print, string.format(
-                    "[Simcade Prof] tick=%dus (sfAvg=%dus) | wall=%d(%d) tread=%d(%d) curb=%d(%d) susp=%d(n=%d) sol=%d app=%d holo=%d wire=%d net=%d | fCalls=%d fEnts=%d uz=%.4f",
+                    "[Simcade Prof] tick=%dus (sfAvg=%dus) | wall=%d(%d) tread=%d(%d) curb=%d(%d) susp=%d(n=%d) sol=%d app=%d holo=%d wire=%d net=%d | fCalls=%d fEnts=%d uz=%.4f pm=%d sm=%d ucy=%d ip=%d is=%d",
                     math.round(prof.total * us), qAvg,
                     math.round(prof.tWall * us), math.round(prof.cWall / s),
                     math.round(prof.tTread * us), math.round(prof.cTread / s),
@@ -3129,7 +3856,9 @@ function SimcadeCore.init(CONFIG)
                     math.round(prof.tSolver * us), math.round(prof.tApply * us),
                     math.round(prof.tHolo * us), math.round(prof.tWire * us),
                     math.round(prof.tNet * us), math.round(prof.fCalls / s),
-                    ctrlState._filterCount or 0, driverUp.z
+                    ctrlState._filterCount or 0, driverUp.z,
+                    math.round(physMass), math.round(supportMass), useContactYaw and 1 or 0,
+                    math.round(ctrlState._profIPhysYaw or 0), math.round(ctrlState._profISolYaw or 0)
                 ))
                 prof.nextPrint = nowTick + 1.5
                 prof.samples, prof.total = 0, 0

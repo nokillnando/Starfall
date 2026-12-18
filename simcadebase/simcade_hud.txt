@@ -7,6 +7,7 @@ SimcadeHUD = SimcadeHUD or {}
 -- Baselines are per wheel and are committed by the server after a successful send.
 function SimcadeHUD.wheelFields(previous, writing)
     local values, index = {}, 0
+    local anyChanged = false
     local io = {}
     local function field(value, write, read, bits)
         index = index + 1
@@ -14,6 +15,7 @@ function SimcadeHUD.wheelFields(previous, writing)
         if previous then old = previous[index] end
         if writing then
             local changed = value ~= old
+            if changed then anyChanged = true end
             net.writeBool(changed)
             if changed then
                 if bits then write(value, bits) else write(value) end
@@ -26,6 +28,7 @@ function SimcadeHUD.wheelFields(previous, writing)
         values[index] = value
         return value
     end
+    function io.changed() return anyChanged end
     function io.int(v, bits) return field(v, net.writeInt, net.readInt, bits) end
     function io.uint(v, bits) return field(v, net.writeUInt, net.readUInt, bits) end
     function io.bool(v) return field(v, net.writeBool, net.readBool) end
@@ -207,42 +210,102 @@ function SimcadeHUD.initClient(cfg)
         end
     end
 
-    net.receive("Simcade_StateSync", function()
+    net.receive("sc_h", function()
+        local base = net.readEntity()
+        local pod = net.readBool() and net.readEntity() or nil
+        local fullTelemetry = net.readBool()
+        local manual = net.readBool()
+        local ignition = net.readUInt(2)
+        local running = net.readBool()
+        local prev = hudState
+        if not fullTelemetry then
+            hudState = {
+                base         = base,
+                pod          = pod,
+                manual       = manual,
+                ignition     = ignition,
+                running      = running,
+                gear         = (prev and prev.gear) or "1",
+                rpm          = (prev and prev.rpm) or 0,
+                redline      = (prev and prev.redline) or 7600,
+                kmh          = (prev and prev.kmh) or 0,
+                compound     = (prev and prev.compound) or (TIRE.DefaultCompound or "Sport"),
+                halfThrottle = false,
+                clutchDown   = false,
+                steer        = 0,
+                wsEnabled    = (prev and prev.wsEnabled) or false,
+                wsFrontPct   = (prev and prev.wsFrontPct) or 50,
+                wsLeftPct    = (prev and prev.wsLeftPct) or 50,
+                wsFwdG       = (prev and prev.wsFwdG) or 0,
+                wsLatG       = (prev and prev.wsLatG) or 0,
+                wsVertMult   = (prev and prev.wsVertMult) or 1.0,
+                clutch       = 0,
+            }
+            return
+        end
+        local gear         = net.readString()
+        local rpm          = net.readUInt(16)
+        local redline      = net.readUInt(16)
+        local kmh          = net.readUInt(16) * 0.1
+        local halfThrottle = net.readBool()
+        local clutchDown   = net.readBool()
+        local clutch       = net.readUInt(8) / 255
+        local steer        = net.readBool() and (net.readInt(12) * 0.001) or 0
+        local compound     = net.readBool() and net.readString() or ((prev and prev.compound) or (TIRE.DefaultCompound or "Sport"))
+        local wsEnabled    = (prev and prev.wsEnabled) or false
+        local wsFrontPct   = (prev and prev.wsFrontPct) or 50
+        local wsLeftPct    = (prev and prev.wsLeftPct) or 50
+        local wsFwdG       = (prev and prev.wsFwdG) or 0
+        local wsLatG       = (prev and prev.wsLatG) or 0
+        local wsVertMult   = (prev and prev.wsVertMult) or 1.0
+        if net.readBool() then
+            wsEnabled  = net.readBool()
+            wsFrontPct = net.readUInt(10) * 0.1
+            wsLeftPct  = net.readUInt(10) * 0.1
+            wsFwdG     = net.readInt(12) * 0.01
+            wsLatG     = net.readInt(12) * 0.01
+            wsVertMult = net.readUInt(10) * 0.01
+        end
         hudState = {
-            base         = net.readEntity(),
-            manual       = net.readBool(),
-            gear         = net.readString(),
-            rpm          = net.readFloat(),
-            redline      = net.readFloat(),
-            kmh          = net.readFloat(),
-            compound     = net.readString(),
-            halfThrottle = net.readBool(),
-            clutchDown   = net.readBool(),
-            ignition     = net.readUInt(2),
-            running      = net.readBool(),
-            steer        = net.readFloat(),
-            pod          = net.readBool() and net.readEntity() or nil,
-            wsEnabled    = net.readBool(),
-            wsFrontPct   = net.readFloat(),
-            wsLeftPct    = net.readFloat(),
-            wsFwdG       = net.readFloat(),
-            wsLatG       = net.readFloat(),
-            wsVertMult   = net.readFloat(),
-            clutch       = net.readUInt(8) / 255,
+            base         = base,
+            manual       = manual,
+            gear         = gear,
+            rpm          = rpm,
+            redline      = redline,
+            kmh          = kmh,
+            compound     = compound,
+            halfThrottle = halfThrottle,
+            clutchDown   = clutchDown,
+            ignition     = ignition,
+            running      = running,
+            steer        = steer,
+            pod          = pod,
+            wsEnabled    = wsEnabled,
+            wsFrontPct   = wsFrontPct,
+            wsLeftPct    = wsLeftPct,
+            wsFwdG       = wsFwdG,
+            wsLatG       = wsLatG,
+            wsVertMult   = wsVertMult,
+            clutch       = clutch,
         }
     end)
 
-    net.receive("Simcade_WheelDebug", function()
-        wheelDebug.base       = net.readEntity()
-        wheelDebug.fwdLocal   = readDirection()
-        wheelDebug.rightLocal = readDirection()
-        wheelDebug.comLocal = net.readVector()
-        local hasRays = net.readBool()
-        if net.readBool() then
+    net.receive("sc_w", function()
+        wheelDebug.base = net.readEntity()
+        local hasRays    = net.readBool()
+        local reset      = net.readBool()
+        local full       = net.readBool()
+        local hasForces  = net.readBool()
+        local hasVectors = net.readBool()
+        if reset then
             wheelBaselines, wheelDebug.wheels, smoothTelemetry = {}, {}, {}
         end
-        local full = net.readBool()
-        local first, count = net.readUInt(32), net.readUInt(4)
+        if full then
+            wheelDebug.fwdLocal   = readDirection()
+            wheelDebug.rightLocal = readDirection()
+            wheelDebug.comLocal   = net.readVector()
+        end
+        local first, count = net.readUInt(8), net.readUInt(4)
         if not full then
             for i = first, first + count - 1 do
                 local b = wheelBaselines[i]
@@ -251,28 +314,43 @@ function SimcadeHUD.initClient(cfg)
         end
         local list = wheelDebug.wheels
         local pendingBaselines = {}
+        local defaultAxle = -wheelDebug.rightLocal
+        local defaultNormal = wheelDebug.rightLocal:cross(wheelDebug.fwdLocal):getNormalized()
         for i = first, first + count - 1 do
             local io, values = SimcadeHUD.wheelFields(not full and wheelBaselines[i], false)
             pendingBaselines[i] = values
             local hx = (io.int(nil, 16) or 0) * 0.1
             local hy = (io.int(nil, 16) or 0) * 0.1
             local hz = (io.int(nil, 16) or 0) * 0.1
+            local latRatio   = (io.int(nil, 16) or 0) * 0.001
+            local longRatio  = (io.int(nil, 16) or 0) * 0.001
+            local slipAngle  = (io.int(nil, 16) or 0) * 0.01
+            local slipRatio  = (io.int(nil, 16) or 0) * 0.001
+            local isFront    = io.bool() == true
+            local isGrounded = io.bool() == true
+            local loadKN     = (io.uint(nil, 16) or 0) * 0.01
+            local camberDeg  = (io.int(nil, 16) or 0) * 0.01
+            local camberFy   = hasForces and ((io.int(nil, 16) or 0) * 0.01) or 0
+            local lateralFy  = hasForces and ((io.int(nil, 16) or 0) * 0.01) or 0
+            local isRightSide = io.bool() == true
+            local axleLocal   = hasVectors and io.direction() or defaultAxle
+            local normalLocal = hasVectors and io.direction() or defaultNormal
             list[i] = {
-                hubLocal   = Vector(hx, hy, hz),
-                latRatio   = (io.int(nil, 16) or 0) * 0.001,
-                longRatio  = (io.int(nil, 16) or 0) * 0.001,
-                slipAngle  = (io.int(nil, 16) or 0) * 0.01,
-                slipRatio  = (io.int(nil, 16) or 0) * 0.001,
-                isFront    = io.bool() == true,
-                name       = (cfg.WHEELS[i] and cfg.WHEELS[i].name) or ("W" .. i),
-                isGrounded = io.bool() == true,
-                loadKN     = (io.uint(nil, 16) or 0) * 0.01,
-                camberDeg  = (io.int(nil, 16) or 0) * 0.01,
-                camberFy   = io.float() or 0,
-                lateralFy  = io.float() or 0,
-                isRightSide = io.bool() == true,
-                axleLocal   = io.direction(),
-                normalLocal = io.direction(),
+                hubLocal    = Vector(hx, hy, hz),
+                latRatio    = latRatio,
+                longRatio   = longRatio,
+                slipAngle   = slipAngle,
+                slipRatio   = slipRatio,
+                isFront     = isFront,
+                name        = (cfg.WHEELS[i] and cfg.WHEELS[i].name) or ("W" .. i),
+                isGrounded  = isGrounded,
+                loadKN      = loadKN,
+                camberDeg   = camberDeg,
+                camberFy    = camberFy,
+                lateralFy   = lateralFy,
+                isRightSide = isRightSide,
+                axleLocal   = axleLocal,
+                normalLocal = normalLocal,
             }
             if io.bool() then
                 list[i].springTop = io.point()
@@ -512,8 +590,14 @@ function SimcadeHUD.initClient(cfg)
         local dbgTelemetry3D  = pickDbg(DBG.telemetry3D, TIRE.ShowTelemetry3D, nil)
         local dbgTireDebug    = pickDbg(DBG.tireDebug, TIRE.ShowTireDebug, false) == true
         local dbgCamber       = pickDbg(DBG.camberDebug, TIRE.ShowCamberDebug, false) == true
+        local dbgWheelCards   = pickDbg(DBG.wheelCards, nil, nil)
         local dbgAxle         = pickDbg(DBG.axleDebug, SUSP.showAxleDebug, false) == true
         local show3D = canSeeDebug and dbgTelemetryHUD and ((dbgTelemetry3D == true) or (dbgTelemetry3D == nil and dbgTireDebug))
+        local showCamber = canSeeDebug and dbgTelemetryHUD and dbgCamber
+        local showCards = canSeeDebug and dbgTelemetryHUD and (
+            (dbgWheelCards == true)
+            or (dbgWheelCards == nil and (dbgCamber or dbgTireDebug or (dbgTelemetry3D == true)))
+        )
         local baseEnt = wheelDebug.base
         if canSeeDebug and baseEnt and baseEnt:isValid() and dbgAxle then
             local function line(a, b)
@@ -546,33 +630,35 @@ function SimcadeHUD.initClient(cfg)
                 end
             end
         end
-        if show3D and baseEnt and baseEnt:isValid() and #wheelDebug.wheels > 0 then
-            local callouts = dbgCamber and {} or nil
-            local cPos = baseEnt:getPos()
-            local liveFwd = baseEnt:localToWorldVector(wheelDebug.fwdLocal)
-            local liveRight = baseEnt:localToWorldVector(wheelDebug.rightLocal)
-            local liveUp = liveRight:cross(liveFwd):getNormalized()
-            local sCenter = cPos:toScreen()
-            local sFront  = (cPos + liveFwd * 65):toScreen()
-            local sRight  = (cPos + liveRight * 45):toScreen()
-            local sUp     = (cPos + liveUp * 45):toScreen()
-            if sCenter.visible and sFront.visible then
-                render.setColor(Color(60, 220, 255, 220))
-                render.drawLine(sCenter.x, sCenter.y, sFront.x, sFront.y)
-                setFontSafe(smallFont)
-                drawTextAligned(sFront.x, sFront.y - 8 * scale, ">>> FRONT (FWD) >>>", 1, 1)
-            end
-            if sCenter.visible and sRight.visible then
-                render.setColor(Color(255, 120, 80, 190))
-                render.drawLine(sCenter.x, sCenter.y, sRight.x, sRight.y)
-                setFontSafe(smallFont)
-                drawTextAligned(sRight.x, sRight.y - 8 * scale, "RIGHT", 1, 1)
-            end
-            if sCenter.visible and sUp.visible then
-                render.setColor(Color(90, 150, 255, 220))
-                render.drawLine(sCenter.x, sCenter.y, sUp.x, sUp.y)
-                setFontSafe(smallFont)
-                drawTextAligned(sUp.x, sUp.y - 8 * scale, "UP", 1, 1)
+        if (show3D or showCamber or showCards) and baseEnt and baseEnt:isValid() and #wheelDebug.wheels > 0 then
+            local callouts = showCards and {} or nil
+            if show3D then
+                local cPos = baseEnt:getPos()
+                local liveFwd = baseEnt:localToWorldVector(wheelDebug.fwdLocal)
+                local liveRight = baseEnt:localToWorldVector(wheelDebug.rightLocal)
+                local liveUp = liveRight:cross(liveFwd):getNormalized()
+                local sCenter = cPos:toScreen()
+                local sFront  = (cPos + liveFwd * 65):toScreen()
+                local sRight  = (cPos + liveRight * 45):toScreen()
+                local sUp     = (cPos + liveUp * 45):toScreen()
+                if sCenter.visible and sFront.visible then
+                    render.setColor(Color(60, 220, 255, 220))
+                    render.drawLine(sCenter.x, sCenter.y, sFront.x, sFront.y)
+                    setFontSafe(smallFont)
+                    drawTextAligned(sFront.x, sFront.y - 8 * scale, ">>> FRONT (FWD) >>>", 1, 1)
+                end
+                if sCenter.visible and sRight.visible then
+                    render.setColor(Color(255, 120, 80, 190))
+                    render.drawLine(sCenter.x, sCenter.y, sRight.x, sRight.y)
+                    setFontSafe(smallFont)
+                    drawTextAligned(sRight.x, sRight.y - 8 * scale, "RIGHT", 1, 1)
+                end
+                if sCenter.visible and sUp.visible then
+                    render.setColor(Color(90, 150, 255, 220))
+                    render.drawLine(sCenter.x, sCenter.y, sUp.x, sUp.y)
+                    setFontSafe(smallFont)
+                    drawTextAligned(sUp.x, sUp.y - 8 * scale, "UP", 1, 1)
+                end
             end
 
             for i, w in ipairs(wheelDebug.wheels) do
@@ -582,11 +668,13 @@ function SimcadeHUD.initClient(cfg)
                     callouts[#callouts + 1] = { wheel = w, x = sPos.x, y = sPos.y }
                 end
                 if sPos and sPos.visible and not w.isGrounded then
-                    setFontSafe(smallFont)
-                    render.setColor(Color(225, 225, 225))
-                    drawTextAligned(sPos.x, sPos.y, w.name .. " · air", 1, 1)
+                    if show3D then
+                        setFontSafe(smallFont)
+                        render.setColor(Color(225, 225, 225))
+                        drawTextAligned(sPos.x, sPos.y, w.name .. " · air", 1, 1)
+                    end
                 elseif sPos and sPos.visible then
-                    if callouts then
+                    if showCamber then
                         local axle = baseEnt:localToWorldVector(w.axleLocal)
                         local normal = baseEnt:localToWorldVector(w.normalLocal)
                         local wheelUp = normal - axle * normal:dot(axle)
@@ -602,42 +690,44 @@ function SimcadeHUD.initClient(cfg)
                             end
                         end
                     end
-                    local sm = smoothTelemetry[i] or {}
-                    local barW = 10 * scale
-                    local gap = 12 * scale
-                    local barH = 44 * scale
-                    local latX = sPos.x - barW - gap * 0.5 - 6 * scale
-                    local longX = sPos.x + 6 * scale
-                    local latR = clamp(sm.latRatio or w.latRatio or 0, 0, 1.5)
-                    local longR = clamp(sm.longRatio or w.longRatio or 0, 0, 1.5)
-                    local cLat = (latR >= 1.0 and Color(255, 40, 40)) or (latR > 0.85 and Color(255, 255, 0)) or Color(0, 255, 80)
-                    local cLng = (longR >= 1.0 and Color(255, 40, 40)) or (longR > 0.85 and Color(255, 180, 0)) or Color(0, 200, 255)
+                    if show3D then
+                        local sm = smoothTelemetry[i] or {}
+                        local barW = 10 * scale
+                        local gap = 12 * scale
+                        local barH = 44 * scale
+                        local latX = sPos.x - barW - gap * 0.5 - 6 * scale
+                        local longX = sPos.x + 6 * scale
+                        local latR = clamp(sm.latRatio or w.latRatio or 0, 0, 1.5)
+                        local longR = clamp(sm.longRatio or w.longRatio or 0, 0, 1.5)
+                        local cLat = (latR >= 1.0 and Color(255, 40, 40)) or (latR > 0.85 and Color(255, 255, 0)) or Color(0, 255, 80)
+                        local cLng = (longR >= 1.0 and Color(255, 40, 40)) or (longR > 0.85 and Color(255, 180, 0)) or Color(0, 200, 255)
 
-                    render.setColor(Color(0, 0, 0, 200))
-                    drawOutlineSafe(latX - 1, sPos.y - barH - 1, barW + 2, barH + 2)
-                    drawOutlineSafe(longX - 1, sPos.y - barH - 1, barW + 2, barH + 2)
-                    render.setColor(Color(0, 0, 0, 150))
-                    render.drawRect(latX, sPos.y - barH, barW, barH)
-                    render.drawRect(longX, sPos.y - barH, barW, barH)
+                        render.setColor(Color(0, 0, 0, 200))
+                        drawOutlineSafe(latX - 1, sPos.y - barH - 1, barW + 2, barH + 2)
+                        drawOutlineSafe(longX - 1, sPos.y - barH - 1, barW + 2, barH + 2)
+                        render.setColor(Color(0, 0, 0, 150))
+                        render.drawRect(latX, sPos.y - barH, barW, barH)
+                        render.drawRect(longX, sPos.y - barH, barW, barH)
 
-                    local latFill = barH * math.min(1, latR)
-                    local longFill = barH * math.min(1, longR)
-                    render.setColor(cLat)
-                    render.drawRect(latX, sPos.y - latFill, barW, latFill)
-                    render.setColor(cLng)
-                    render.drawRect(longX, sPos.y - longFill, barW, longFill)
+                        local latFill = barH * math.min(1, latR)
+                        local longFill = barH * math.min(1, longR)
+                        render.setColor(cLat)
+                        render.drawRect(latX, sPos.y - latFill, barW, latFill)
+                        render.setColor(cLng)
+                        render.drawRect(longX, sPos.y - longFill, barW, longFill)
 
-                    setFontSafe(smallFont)
-                    render.setColor(cLat)
-                    drawTextAligned(latX + barW * 0.5, sPos.y - barH - 10 * scale, string.format("L:%d%%", math.floor(latR * 100)), 1, 1)
-                    render.setColor(cLng)
-                    drawTextAligned(longX + barW * 0.5, sPos.y - barH - 10 * scale, string.format("X:%d%%", math.floor(longR * 100)), 1, 1)
+                        setFontSafe(smallFont)
+                        render.setColor(cLat)
+                        drawTextAligned(latX + barW * 0.5, sPos.y - barH - 10 * scale, string.format("L:%d%%", math.floor(latR * 100)), 1, 1)
+                        render.setColor(cLng)
+                        drawTextAligned(longX + barW * 0.5, sPos.y - barH - 10 * scale, string.format("X:%d%%", math.floor(longR * 100)), 1, 1)
 
-                    local axleTag = w.isFront and "[FRONT]" or "[REAR]"
-                    local wName = (w.name and w.name ~= "") and w.name or ("W" .. i)
-                    render.setColor(w.isFront and Color(80, 230, 255) or Color(255, 180, 80))
-                    local label = dbgCamber and wName or string.format("%s %s %.0f° | %.1fkN", axleTag, wName, w.slipAngle or 0, w.loadKN or 0)
-                    drawTextAligned(sPos.x, sPos.y + 10 * scale, label, 1, 1)
+                        local axleTag = w.isFront and "[FRONT]" or "[REAR]"
+                        local wName = (w.name and w.name ~= "") and w.name or ("W" .. i)
+                        render.setColor(w.isFront and Color(80, 230, 255) or Color(255, 180, 80))
+                        local label = callouts and wName or string.format("%s %s %.0f° | %.1fkN", axleTag, wName, w.slipAngle or 0, w.loadKN or 0)
+                        drawTextAligned(sPos.x, sPos.y + 10 * scale, label, 1, 1)
+                    end
                 end
             end
             if callouts then drawWheelCallouts(callouts, sw, sh, inThisSeat) end

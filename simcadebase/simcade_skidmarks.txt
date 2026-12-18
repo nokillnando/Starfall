@@ -238,6 +238,8 @@ function SimcadeSkidmarks.initClient(cfg)
             end
         end
         if hologram and hologram.create then
+            if hologram.canSpawn and not hologram.canSpawn() then return nil end
+            if hologram.hologramsLeft and hologram.hologramsLeft() <= 4 then return nil end
             local ok, h = pcall(function()
                 return hologram.create(Vector(), Angle(), "models/Combine_Helicopter/helicopter_bomb01.mdl")
             end)
@@ -432,12 +434,11 @@ function SimcadeSkidmarks.initClient(cfg)
             if (now - q.born) > quadLifetime then
                 if q.mesh and q.mesh.destroy then pcall(function() q.mesh:destroy() end) end
                 if q.holo and q.holo:isValid() then
-                    q.holo:setNoDraw(true)
-                    holoPool[#holoPool + 1] = q.holo
+                    pcall(function() q.holo:remove() end)
                 end
                 table.remove(activeQuads, i)
                 cleaned = cleaned + 1
-                if cleaned >= 4 then break end
+                if cleaned >= 8 then break end
             end
         end
 

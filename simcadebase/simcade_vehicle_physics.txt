@@ -3717,9 +3717,6 @@ local function initializeVehiclePhysicsBridge(PhysicsApi)
         end
         self:prepareFrame()
         self:updateDriverState(dt)
-        -- VPhysics receives one accumulated impulse before reporting new
-        -- contact velocities. Bound coasting slip correction over that interval.
-        self.coastContactDt = controls.useContactYaw and self.drv.thr < 0.05 and dt or nil
 
         for i = 0, 3 do
             self:updateAlignment(self.wheels[i], i == 0 and self.steer.a0 or (i == 1 and self.steer.a1 or 0))
@@ -3732,6 +3729,22 @@ local function initializeVehiclePhysicsBridge(PhysicsApi)
         local n = min(maxSub, max(1, math.ceil(dt / 0.010)))
         local h = dt / n
         self.substepDt = h
+        -- VPhysics receives one accumulated impulse before reporting new
+        -- contact velocities. Bound lateral slip correction over dt while
+        -- coasting or pulling away at low speed so substeps cannot overshoot.
+        if controls.useContactYaw then
+            local spd = self.speed or 0
+            if self.drv.thr < 0.05 or spd <= 4.0 then
+                self.coastContactDt = dt
+            elseif spd < 7.0 then
+                local blend = (spd - 4.0) / 3.0
+                self.coastContactDt = dt + (h - dt) * blend
+            else
+                self.coastContactDt = nil
+            end
+        else
+            self.coastContactDt = nil
+        end
 
         -- 5. Record start-of-substeps rigid-body velocities & run bounded substeps (2 max by default)
         local vx0, vy0, vz0 = self.v[0], self.v[1], self.v[2]

@@ -58,17 +58,28 @@ local function buildTreadPoints(count)
             { 0,     0.5,  1.0, false },
             { 0,    -0.5,  1.0, false },
         }
+    elseif n == 6 then
+        local rzMid = math.sqrt(1 - 0.55 * 0.55)
+        local rzEnd = math.sqrt(1 - 0.88 * 0.88)
+        pts = {
+            {  0,     0.45, 1.0,   true  },
+            {  0,    -0.45, 1.0,   false },
+            {  0.55,  0,    rzMid, false },
+            { -0.55,  0,    rzMid, false },
+            {  0.88,  0,    rzEnd, false },
+            { -0.88,  0,    rzEnd, false },
+        }
     elseif n == 7 then
-        local rzMid = math.sqrt(1 - 0.45 * 0.45)
-        local rzEnd = math.sqrt(1 - 0.80 * 0.80)
+        local rzMid = math.sqrt(1 - 0.55 * 0.55)
+        local rzEnd = math.sqrt(1 - 0.88 * 0.88)
         pts = {
             { 0,     0,    1.0,   true  },
-            { 0.45,  0,    rzMid, false },
-            { -0.45, 0,    rzMid, false },
-            { 0.80,  0.5,  rzEnd, false },
-            { 0.80, -0.5,  rzEnd, false },
-            { -0.80, 0.5,  rzEnd, false },
-            { -0.80,-0.5,  rzEnd, false },
+            { 0.55,  0,    rzMid, false },
+            { -0.55, 0,    rzMid, false },
+            { 0.88,  0.5,  rzEnd, false },
+            { 0.88, -0.5,  rzEnd, false },
+            { -0.88, 0.5,  rzEnd, false },
+            { -0.88,-0.5,  rzEnd, false },
         }
     elseif n == 9 then
         pts = {}
@@ -76,7 +87,7 @@ local function buildTreadPoints(count)
         local lanes = { 0, 0.5, -0.5 }
         for _, station in ipairs(stations) do
             for _, y in ipairs(lanes) do
-                local x = station * (y == 0 and 0.45 or 0.80)
+                local x = station * (y == 0 and 0.55 or 0.88)
                 pts[#pts + 1] = { x, y, math.sqrt(1 - x * x), x == 0 and y == 0 }
             end
         end
@@ -101,7 +112,7 @@ local function buildTreadPoints(count)
             stationVals[1] = 0
         else
             for si = 0, stations - 1 do
-                stationVals[#stationVals + 1] = -0.80 + 1.60 * (si / (stations - 1))
+                stationVals[#stationVals + 1] = -0.88 + 1.76 * (si / (stations - 1))
             end
         end
         for _, x in ipairs(stationVals) do
@@ -113,6 +124,14 @@ local function buildTreadPoints(count)
             end
         end
         if not hasCenter and #pts > 0 then
+            local bestIdx, bestD2 = 1, math.huge
+            for i = 1, #pts do
+                local d2 = pts[i][1] * pts[i][1] + pts[i][2] * pts[i][2]
+                if d2 < bestD2 then bestIdx, bestD2 = i, d2 end
+            end
+            if bestIdx ~= 1 then
+                pts[1], pts[bestIdx] = pts[bestIdx], pts[1]
+            end
             pts[1][4] = true
         end
     end
@@ -173,15 +192,19 @@ function SimcadeSuspension.traceWheelWall(w, mount, up, axle, phys, dt, mass, cf
     w.wallDriveContact = nil
     local radius = w.radius
     local ux, uy, uz = up.x, up.y, up.z
-    local hubOff = min((w.compIn or 0) - w.rideHeight, -2)
+    local hubOff = min((w.compIn or 0) - w.rideHeight, radius * 0.5)
     local hub = Vector(mount.x + ux * hubOff, mount.y + uy * hubOff, mount.z + uz * hubOff)
-    local ratio = clamp(cfg.curbWallHeightRatio or 0.82, 0.1, 1.5)
+    local ratio = clamp(cfg.curbWallHeightRatio or 0.92, 0.1, 1.5)
     local rOff = radius * (ratio - 1)
     local ox, oy, oz = hub.x + ux * rOff, hub.y + uy * rOff, hub.z + uz * rOff
     local origin = Vector(ox, oy, oz)
     local forward = axle:cross(up):getNormalized()
     local side = up:cross(forward)
     w._wallAxle, w._wallUp, w._treadFwd, w._treadSide = axle, up, forward, side
+    local onSteepBank = w.isGrounded and not w.startSolid and w.hitNormal and w.hitNormal.z <= 0.34
+    local groundPos = (w.isGrounded and not onSteepBank and w.hitNormal and w.hitNormal.z > 0.34) and w.contactPos or nil
+    local groundNorm = groundPos and w.hitNormal or nil
+    local probeUp = groundNorm or ((not onSteepBank and uz > 0.20) and Vector(0, 0, 1) or up)
     local rM1 = ratio - 1
     local length = radius * sqrt(1 - rM1 * rM1)
     local width = w.width * 0.5
@@ -189,7 +212,7 @@ function SimcadeSuspension.traceWheelWall(w, mount, up, axle, phys, dt, mass, cf
     local tx, ty, tz = velHub.x * dt, velHub.y * dt, velHub.z * dt
     -- Project sweep travel onto the road plane when grounded so body roll/pitch
     -- at high speed does not aim the wall-height rays downward into low curbs.
-    local travelUp = (w.isGrounded and w.hitNormal and w.hitNormal:dot(up) > 0.55) and w.hitNormal or up
+    local travelUp = groundNorm or ((w.isGrounded and w.hitNormal and w.hitNormal:dot(up) > 0.55) and w.hitNormal or up)
     local tDot = tx * travelUp.x + ty * travelUp.y + tz * travelUp.z
     tx, ty, tz = tx - travelUp.x * tDot, ty - travelUp.y * tDot, tz - travelUp.z * tDot
     local start = origin
@@ -223,14 +246,18 @@ function SimcadeSuspension.traceWheelWall(w, mount, up, axle, phys, dt, mass, cf
         end
         checkedEntity, checkedNormal, checkedPos, checkedLowStep = tr.Entity, normal, tr.HitPos, false
         local inside = tr.HitPos - normal * stepInset
-        local top = supportTrace(inside + up * stepUpClear, inside - up * radius, filter, 0)
+        local top = supportTrace(inside + probeUp * stepUpClear, inside - probeUp * radius, filter, 0)
         if not top or not top.Hit or top.StartSolid then return false end
-        if top.HitNormal:dot(up) <= 0.55 then return false end
+        if top.HitNormal:dot(probeUp) <= 0.34 then
+            local deep = tr.HitPos - normal * min(radius * 0.45, 5.0)
+            top = supportTrace(deep + probeUp * stepUpClear, deep - probeUp * radius, filter, 0)
+            if not top or not top.Hit or top.StartSolid or top.HitNormal:dot(probeUp) <= 0.34 then return false end
+        end
         local outside = tr.HitPos + normal * stepInset
-        local road = supportTrace(outside + up * stepUpClear, outside - up * (radius * 1.5), filter, 0)
+        local road = supportTrace(outside + probeUp * stepUpClear, outside - probeUp * (radius * 1.5), filter, 0)
         if not road or not road.Hit or road.StartSolid then return false end
-        local roadAlign = road.HitNormal:dot(up)
-        if roadAlign <= 0.55 then return false end
+        local roadAlign = road.HitNormal:dot(probeUp)
+        if roadAlign <= 0.34 then return false end
         local stepHeight = (top.HitPos - road.HitPos):dot(road.HitNormal) / roadAlign
         checkedLowStep = stepHeight < wallHeight
         return checkedLowStep
@@ -241,15 +268,33 @@ function SimcadeSuspension.traceWheelWall(w, mount, up, axle, phys, dt, mass, cf
     local filterSize = filterTable and #filterTable or 0
     for _, direction in ipairs(wallDirections) do
         local tip = origin + forward * (direction[1] * length) + side * (direction[2] * width)
-        local tr = supportTrace(start, tip + travel, filter, 0)
+        local traceStart = start
+        local traceEnd = tip + travel
+        if groundPos then
+            local sAbove = (traceStart - groundPos):dot(groundNorm)
+            if sAbove < 0.5 then traceStart = traceStart + groundNorm * (0.5 - sAbove) end
+            local eAbove = (traceEnd - groundPos):dot(groundNorm)
+            if eAbove < 0.5 then traceEnd = traceEnd + groundNorm * (0.5 - eAbove) end
+        end
+        local tr = supportTrace(traceStart, traceEnd, filter, 0)
         local buried = tr and tr.StartSolid
         if buried then
             -- A prop can be moved into a parked wheel. Trace back from outside
             -- and use the nearest exit when there is no prior free-space point.
-            tr = supportTrace(origin + (tip - origin) * 2, origin, filter, 0)
+            local backStart = origin + (tip - origin) * 2
+            local backEnd = origin
+            if groundPos then
+                local bsAbove = (backStart - groundPos):dot(groundNorm)
+                if bsAbove < 0.5 then backStart = backStart + groundNorm * (0.5 - bsAbove) end
+                local beAbove = (backEnd - groundPos):dot(groundNorm)
+                if beAbove < 0.5 then backEnd = backEnd + groundNorm * (0.5 - beAbove) end
+            end
+            tr = supportTrace(backStart, backEnd, filter, 0)
         end
-        if tr and tr.Hit and not tr.StartSolid and math.abs(tr.HitNormal:dot(up)) < 0.55 then
-            local normal = (tr.HitNormal - up * tr.HitNormal:dot(up)):getNormalized()
+        if tr and tr.Hit and not tr.StartSolid and math.abs(tr.HitNormal:dot(probeUp)) < 0.34
+            and (onSteepBank or tr.HitNormal.z <= 0.34)
+            and (not groundPos or (tr.HitPos - groundPos):dot(groundNorm) > 0.25) then
+            local normal = (tr.HitNormal - probeUp * tr.HitNormal:dot(probeUp)):getNormalized()
             if not isClimbableCurb(tr, normal) then
                 local gap = (origin - tr.HitPos):dot(normal) - length * math.abs(normal:dot(forward))
                     - width * math.abs(normal:dot(side))
@@ -271,19 +316,16 @@ function SimcadeSuspension.traceWheelWall(w, mount, up, axle, phys, dt, mass, cf
     local body
     if not best.HitWorld and isValid(best.Entity) then body = best.Entity:getPhysicsObject() end
     local velocity = phys:getVelocityAtPoint(best.HitPos)
-    local movable = isValid(body) and body:isMoveable() and hasPermission("entities.applyForce", best.Entity)
     if isValid(body) then velocity = velocity - body:getVelocityAtPoint(best.HitPos) end
     local closing = -velocity:dot(bestNormal)
-    w.wallDriveContact = {point = best.HitPos, normal = bestNormal, body = movable and body or nil,
+    w.wallDriveContact = {point = best.HitPos, normal = bestNormal, body = nil,
         spareSpeed = math.max(0, bestGap / dt - closing)}
     local correction = math.min(-bestGap / dt, radius * 4)
     local speed = math.max(0, closing + correction)
     if speed > 0 then
         local contactMass = mass * 0.5
-        if movable then contactMass = 1 / (1 / contactMass + 1 / math.max(1, body:getMass())) end
         local impulse = bestNormal * (speed * contactMass)
         phys:applyForceOffset(impulse, best.HitPos)
-        if movable then body:applyForceOffset(-impulse, best.HitPos) end
     end
     return best.HitPos, bestNormal
 end
@@ -320,7 +362,8 @@ local function sampleTreadRay(w, mount, up, forward, radialUp, reach, filter, mi
         if central then best, bestDist = tr, w.radius * 0.6 end
     else
         local hn = tr.HitNormal
-        if hn.x * up.x + hn.y * up.y + hn.z * up.z > 0.55 then
+        local upDot = hn.x * up.x + hn.y * up.y + hn.z * up.z
+        if upDot > 0.25 then
             -- A flat step first meets the round tread at its edge, between
             -- stations. Resolve the arc there to avoid discrete jumps in travel.
             local hp = tr.HitPos
@@ -334,7 +377,7 @@ local function sampleTreadRay(w, mount, up, forward, radialUp, reach, filter, mi
                 )
                 if edge and edge.Hit and not edge.StartSolid then
                     local en = edge.HitNormal
-                    if abs(en.x * up.x + en.y * up.y + en.z * up.z) < 0.55 then
+                    if abs(en.x * up.x + en.y * up.y + en.z * up.z) < 0.34 and en.z <= 0.34 then
                         local ep = edge.HitPos
                         local x = clamp((ep.x - mount.x) * forward.x + (ep.y - mount.y) * forward.y + (ep.z - mount.z) * forward.z, -w.radius, w.radius)
                         local r2 = w.radius * w.radius
@@ -617,8 +660,12 @@ function SimcadeSuspension.staticGripImpulse(w, tire, canPark, brake, forward, l
     local tracked = anchored and base:localToWorld(w.restChassisPoint) or patch
     local anchor = anchored and (supportValid and support:localToWorld(w.restAnchor) or w.restAnchor) or patch
     local supportVel = supportValid and (w.supportVel or (anchored and (anchor - w.lastRestWorld) / dt) or support:getVelocity()) or Vector()
-    local yawVelocity = (n * omega:dot(n)):cross(tracked - com)
-    local velocity = vel + yawVelocity - supportVel
+    local arm = tracked - com
+    local rotVelocity = omega:cross(arm)
+    local yawVelocity = (n * omega:dot(n)):cross(arm)
+    local tiltVelocity = rotVelocity - yawVelocity
+    tiltVelocity = tiltVelocity - n * tiltVelocity:dot(n)
+    local velocity = vel + rotVelocity - supportVel
     velocity = velocity - n * velocity:dot(n)
     local heading = forward * (tire.axleY or 1) - left * (tire.axleX or 0)
     local lateral = n:cross(heading):getNormalized()
@@ -680,7 +727,6 @@ function SimcadeSuspension.staticGripImpulse(w, tire, canPark, brake, forward, l
     local velGain = 1 - math.exp(-55 * dt)
     -- Cargo contributes to the static load, but can slide independently.
     -- Limit motion corrections to the receiving body's contact-point inertia.
-    local arm = tracked - com
     local tangentArm = arm - n * arm:dot(n)
     local motion = err * posGain - velocity * velGain
     if parkingHold or parked then
@@ -690,7 +736,7 @@ function SimcadeSuspension.staticGripImpulse(w, tire, canPark, brake, forward, l
         local yawFactor = 0.0254^2 * (yawMassFactor or 0)
         local yawSlip = rolling * (yawVelocity:dot(rolling) / (1 + tangentArm:dot(lateral)^2 * yawFactor))
             + lateral * (yawVelocity:dot(lateral) / (1 + tangentArm:dot(rolling)^2 * yawFactor))
-        motion = (supportVel - vel - yawSlip) * (velGain * (motionMassRatio or 1))
+        motion = (supportVel - vel - yawSlip - tiltVelocity) * (velGain * (motionMassRatio or 1))
         if gradeError then motion = motion + gradeError * (0.4 / dt * (motionMassRatio or 1)) end
     else
         motion = motion * ((motionMassRatio or 1) / (1 + tangentArm:getLengthSqr() * 0.0254^2 * (yawMassFactor or 0)))
@@ -758,15 +804,32 @@ local function probeCurbAxis(phys, w, up, forward, side, bottom, velocity, radiu
         if not w.curbNormal or abs(w.curbNormal:dot(axis)) < 0.25 then return best, bestClosing end
         speed = -w.curbNormal:dot(axis) * 0.1
     end
+    local onSteepBank = w.isGrounded and not w.startSolid and w.hitNormal and w.hitNormal.z <= 0.34
+    local probeUp = (not onSteepBank and w.isGrounded and w.hitNormal and w.hitNormal.z > 0.34) and w.hitNormal or up
     local dir = speed > 0 and axis or -axis
+    if probeUp ~= up then
+        -- Project curb sweep onto the road plane so heavy chassis roll cannot
+        -- aim the sidewall probe downward into flat ground or floor seams.
+        local proj = dir - probeUp * dir:dot(probeUp)
+        local pLenSq = proj:getLengthSqr()
+        if pLenSq < 0.04 then return best, bestClosing end
+        dir = proj / sqrt(pLenSq)
+    end
     local sweep = abs(speed) * dt
     -- Once the wheel travels more than its radius in a tick a narrow lip
     -- can pass between tread samples. Sweep close to the road in that case.
     local rayHeight = rollingProbe and sweep > radius and min(probeHeight, 0.25) or probeHeight
     local start = bottom + up * rayHeight
+    if probeUp ~= up and w.contactPos then
+        local aboveRoad = (start - w.contactPos):dot(probeUp)
+        if aboveRoad < rayHeight then
+            start = start + probeUp * (rayHeight - aboveRoad)
+        end
+    end
     local tr = supportTrace(start, start + dir * (extent * reachScale + sweep), filter, minMass)
-    if not tr or not tr.Hit or tr.StartSolid or abs(tr.HitNormal:dot(up)) >= 0.55 then return best, bestClosing end
-    local normal = (tr.HitNormal - up * tr.HitNormal:dot(up)):getNormalized()
+    if not tr or not tr.Hit or tr.StartSolid or abs(tr.HitNormal:dot(probeUp)) >= 0.34
+        or (not onSteepBank and tr.HitNormal.z > 0.34) then return best, bestClosing end
+    local normal = (tr.HitNormal - probeUp * tr.HitNormal:dot(probeUp)):getNormalized()
     local relative = phys:getVelocityAtPoint(tr.HitPos)
     if not tr.HitWorld and isValid(tr.Entity) then
         local body = tr.Entity:getPhysicsObject()
@@ -778,18 +841,18 @@ local function probeCurbAxis(phys, w, up, forward, side, bottom, velocity, radiu
     -- the face continues above the wheel's wall-height threshold.
     local inset = min(0.5, radius * 0.03)
     local inside = tr.HitPos - normal * inset
-    local top = supportTrace(inside + up * (wallHeight + 0.1 - rayHeight), inside, filter, minMass)
+    local top = supportTrace(inside + probeUp * (wallHeight + 0.1 - rayHeight), inside, filter, minMass)
     if not top or not top.Hit then return best, bestClosing end
     local height = wallHeight
     if not top.StartSolid then
-        if top.HitNormal:dot(up) <= 0.55 then return best, bestClosing end
+        if top.HitNormal:dot(probeUp) <= 0.55 then return best, bestClosing end
         -- Measure the rise from the road immediately outside the face.
         -- The hub-derived bottom can lie below both sides of a flat seam.
         local outside = tr.HitPos + normal * inset
-        local road = supportTrace(outside + up * (wallHeight + 0.1 - rayHeight),
-            outside - up * (radius + rayHeight), filter, minMass)
+        local road = supportTrace(outside + probeUp * (wallHeight + 0.1 - rayHeight),
+            outside - probeUp * (radius + rayHeight), filter, minMass)
         if not road or not road.Hit or road.StartSolid then return best, bestClosing end
-        local roadAlign = road.HitNormal:dot(up)
+        local roadAlign = road.HitNormal:dot(probeUp)
         if roadAlign <= 0.55 then return best, bestClosing end
         height = min(wallHeight, (top.HitPos - road.HitPos):dot(road.HitNormal) / roadAlign)
         -- Clamp against the preceding road plane so recessed grooves (like rail
@@ -803,10 +866,10 @@ local function probeCurbAxis(phys, w, up, forward, side, bottom, velocity, radiu
         -- `outside` far below the road. Sample further back along the approach.
         local approachDist = min(6.0, max(3.0, radius * 0.55))
         local approachPos = tr.HitPos + normal * approachDist
-        local approach = supportTrace(approachPos + up * (wallHeight + 0.1 - rayHeight),
-            approachPos - up * (radius + rayHeight), filter, minMass)
+        local approach = supportTrace(approachPos + probeUp * (wallHeight + 0.1 - rayHeight),
+            approachPos - probeUp * (radius + rayHeight), filter, minMass)
         if approach and approach.Hit and not approach.StartSolid then
-            local appAlign = approach.HitNormal:dot(up)
+            local appAlign = approach.HitNormal:dot(probeUp)
             if appAlign > 0.55 then
                 local riseFromApproach = (top.HitPos - approach.HitPos):dot(approach.HitNormal) / appAlign
                 height = min(height, riseFromApproach)
@@ -818,9 +881,9 @@ local function probeCurbAxis(phys, w, up, forward, side, bottom, velocity, radiu
         if height < wallHeight then
             local farDepth = min(4.0, max(2.5, radius * 0.30))
             local farInside = tr.HitPos - normal * farDepth
-            local farTop = supportTrace(farInside + up * (wallHeight + 0.1 - rayHeight),
-                farInside - up * (radius + rayHeight), filter, minMass)
-            if farTop and farTop.Hit and not farTop.StartSolid and farTop.HitNormal:dot(up) > 0.55 then
+            local farTop = supportTrace(farInside + probeUp * (wallHeight + 0.1 - rayHeight),
+                farInside - probeUp * (radius + rayHeight), filter, minMass)
+            if farTop and farTop.Hit and not farTop.StartSolid and farTop.HitNormal:dot(probeUp) > 0.55 then
                 local farRise = (farTop.HitPos - road.HitPos):dot(road.HitNormal) / roadAlign
                 if previous and prevAlign > 0.55 then
                     farRise = min(farRise, (farTop.HitPos - previous):dot(previousNormal) / prevAlign)
@@ -842,10 +905,10 @@ end
 -- Sweep the leading tread and sidewall independently. A glancing scrape can
 -- have substantial forward speed with only a small velocity into the curb.
 function SimcadeSuspension.applyCurbBlock(phys, w, up, axle, dt, mass, wheels, gravity, cfg, filter)
-    if cfg.curbTripEnabled == false then return end
+    if cfg.curbTripEnabled == false or w.startSolid then return end
     local reachScale = max(0, cfg.curbProbeDistMult or 1)
     if reachScale == 0 then return end
-    local hub = w.mountPos + up * min(w.compIn - w.rideHeight, -2)
+    local hub = w.mountPos + up * min(w.compIn - w.rideHeight, w.radius * 0.5)
     local velocity = phys:getVelocityAtPoint(hub)
     if w.supportVel then
         velocity = velocity - w.supportVel
@@ -870,7 +933,7 @@ function SimcadeSuspension.applyCurbBlock(phys, w, up, axle, dt, mass, wheels, g
     local bottom = hub - up * (radius + min(radius, rise))
     local probeHeight = clamp(radius * (cfg.curbProbeHeightRatio or 0.14), 0.1,
         max(0.1, cfg.curbProbeMaxHeight or 4.5))
-    local wallHeight = radius * clamp(cfg.curbWallHeightRatio or 0.82, 0.1, 1.5)
+    local wallHeight = radius * clamp(cfg.curbWallHeightRatio or 0.92, 0.1, 1.5)
     local minHeight = max(0.25, cfg.curbMinHeight or 1.75, radius * (cfg.curbClimbRatio or 0.42))
     local best, bestClosing = nil, -1
     local filterTable = type(filter) == "table" and filter or nil
@@ -891,7 +954,9 @@ function SimcadeSuspension.applyCurbBlock(phys, w, up, axle, dt, mass, wheels, g
             previous = nil
         end
     end
-    local prevAlign = (previous and previousNormal) and previousNormal:dot(up) or 0
+    local onSteepBank = w.isGrounded and not w.startSolid and w.hitNormal and w.hitNormal.z <= 0.34
+    local probeUp = (not onSteepBank and w.isGrounded and w.hitNormal and w.hitNormal.z > 0.34) and w.hitNormal or up
+    local prevAlign = (previous and previousNormal) and previousNormal:dot(probeUp) or 0
 
     best, bestClosing = probeCurbAxis(phys, w, up, forward, side, bottom, velocity, radius, halfWidth, reachScale, probeHeight, wallHeight, minHeight, dt, filter, minMass, previous, previousNormal, prevAlign, forward, radius, true, best, bestClosing)
     best, bestClosing = probeCurbAxis(phys, w, up, forward, side, bottom, velocity, radius, halfWidth, reachScale, probeHeight, wallHeight, minHeight, dt, filter, minMass, previous, previousNormal, prevAlign, side, halfWidth, false, best, bestClosing)
@@ -906,13 +971,14 @@ function SimcadeSuspension.applyCurbBlock(phys, w, up, axle, dt, mass, wheels, g
         and math.abs(rolling) >= (cfg.curbFwdMinSpeed or 80)
         and math.abs(rolling) > math.abs(velocity:dot(side)) then
         local travel = w.contactPos - previous
-        local height = travel:dot(previousNormal) / math.max(0.55, previousNormal:dot(up))
+        local height = travel:dot(previousNormal) / math.max(0.55, previousNormal:dot(probeUp))
         if height > minHeight and height < wallHeight and travel:dot(forward) * rolling > 0 then
             -- Check for a riser between the samples. A change of road normal
             -- alone can produce an apparent rise over a long physics tick.
-            local edge = supportTrace(previous + up * (height * 0.5),
-                w.contactPos - up * (height * 0.5), filter, minMass)
-            if edge and edge.Hit and not edge.StartSolid and edge.HitNormal:dot(up) < 0.85
+            local edge = supportTrace(previous + probeUp * (height * 0.5),
+                w.contactPos - probeUp * (height * 0.5), filter, minMass)
+            if edge and edge.Hit and not edge.StartSolid and edge.HitNormal:dot(probeUp) < 0.85
+                and (onSteepBank or edge.HitNormal.z <= 0.34)
                 and edge.HitNormal:dot(forward) * rolling < 0 then
                 bestClosing = math.abs(rolling)
                 best = { normal = rolling > 0 and -forward or forward, pos = w.contactPos,
@@ -1065,10 +1131,13 @@ function SimcadeSuspension.computeWheelForce(params)
     end
     local dampK   = cCrit * ((velComp >= 0) and (bumpRatio * bumpDampMult) or (rebRatio * rebDampMult))
 
-    -- Digressive compression damping above 60 in/s so sharp curb/step spikes don't violently kick the chassis
+    -- Digressive damping above 60 in/s on both bump and rebound so sharp hits don't kick violently
+    -- and fast rebound doesn't collapse the unloaded wheel to zero or stall recovery.
     local effVelComp = velComp
     if velComp > 60 then
         effVelComp = math.min(140, 60 + (velComp - 60) * 0.20)
+    elseif velComp < -150 then
+        effVelComp = math.max(-240, -150 + (velComp + 150) * 0.40)
     end
     local springForceV = springComp * kSpring + helperForce + effVelComp * dampK
 
@@ -1159,8 +1228,14 @@ local function evalWheelForceFast(spec, compIn, rate, cornerVelZ)
     local bumpLimit = spec.bumpLimit
     local springComp = compIn < bumpLimit and compIn or bumpLimit
     local velComp = rate < -450 and -450 or (rate > 450 and 450 or rate)
-    local effVel = velComp > 60 and (60 + (velComp - 60) * 0.20) or velComp
-    if effVel > 140 then effVel = 140 end
+    local effVel = velComp
+    if effVel > 60 then
+        effVel = 60 + (effVel - 60) * 0.20
+        if effVel > 140 then effVel = 140 end
+    elseif effVel < -150 then
+        effVel = -150 + (effVel + 150) * 0.40
+        if effVel < -240 then effVel = -240 end
+    end
 
     local helperPeak = spec.helperPeak
     local helperForce = 0

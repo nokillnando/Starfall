@@ -519,27 +519,35 @@ function SimcadeSounds.initClient(cfg)
         return false
     end
 
-    net.receive("Simcade_AudioSync", function()
+    net.receive("sc_a", function()
         if isCpuHot(0.85) then return end
         local ent         = net.readEntity()
         local rpm         = net.readUInt(16)
-        local redline     = net.readUInt(16)
         local thr         = net.readUInt(8) / 255
-        local boost       = net.readInt(16) * 0.1
         local skid        = net.readUInt(8) / 170
         local speed       = net.readUInt(16)
         local cranking    = net.readBool()
         local running     = net.readBool()
-        local gearChanged   = net.readBool()
-        local gear          = net.readString()
-        local bov           = net.readBool()
-        local suspBumpQ     = net.readUInt(4)
-        local suspDroopQ    = net.readUInt(4)
-        local surfId        = net.readUInt(8)
-        local hasEngEnt     = net.readBool()
-        local engEnt        = hasEngEnt and net.readEntity() or nil
-        local hornHeld      = net.readBool()
-        local skidSurfId    = (net.getBitsLeft and net.getBitsLeft() >= 8) and net.readUInt(8) or surfId
+        local gearChanged = net.readBool()
+        local bov         = net.readBool()
+        local hornHeld    = net.readBool()
+        local surfId      = net.readUInt(8)
+        local boost       = net.readBool() and (net.readInt(16) * 0.1) or 0
+        local suspBumpQ, suspDroopQ = 0, 0
+        if net.readBool() then
+            suspBumpQ  = net.readUInt(4)
+            suspDroopQ = net.readUInt(4)
+        end
+        local skidSurfId  = net.readBool() and net.readUInt(8) or surfId
+        local gear        = net.readBool() and net.readString() or (lastAudio.gear or "1")
+        local redline     = lastAudio.redline or 8000
+        local hasMeta     = net.readBool()
+        local engEnt      = nil
+        if hasMeta then
+            redline = net.readUInt(16)
+            local hasEngEnt = net.readBool()
+            engEnt = hasEngEnt and net.readEntity() or nil
+        end
 
         lastAudio.rpm        = rpm
         lastAudio.redline    = math.max(3000, redline or 8000)
@@ -555,7 +563,12 @@ function SimcadeSounds.initClient(cfg)
         lastAudio.horn       = hornHeld
 
         if ent and ent:isValid() then
-            local resolvedEngEnt = (engEnt and engEnt:isValid()) and engEnt or ent
+            local resolvedEngEnt
+            if hasMeta then
+                resolvedEngEnt = (engEnt and engEnt:isValid()) and engEnt or ent
+            else
+                resolvedEngEnt = (baseEnt == ent and soundTick.engineEnt and soundTick.engineEnt:isValid()) and soundTick.engineEnt or ent
+            end
             if baseEnt ~= ent or soundTick.engineEnt ~= resolvedEngEnt then
                 pendingBaseEnt = ent
                 soundTick.pendingEngineEnt = resolvedEngEnt

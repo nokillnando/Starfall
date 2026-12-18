@@ -100,7 +100,10 @@ function SimcadeSteering.updateInput(chassis, input, dt)
     local keyRate = 1 + (max(0, driftRate) - 1) * manualBlend
     local speedFraction = min(absFwd / speedEffect, 1)
     local steerStep = curvedIn * steerSpeed * keyRate * stepDt
-    local countersteerInputFactor = 1 - abs(rawIn) * (1 - autoCounterInputScale)
+    -- Never drop auto-countersteer when the driver is actively steering WITH it
+    -- (pressing to go outside the drift); only attenuate it when steering against it.
+    local countersteerInputFactor = (steerStep * countersteerCorrection > 0) and 1
+        or (1 - abs(rawIn) * (1 - autoCounterInputScale))
     local angleT = clamp(curDeg + steerStep + countersteerCorrection * countersteerInputFactor, -maxAng, maxAng)
     if abs(rawIn) < 0.01 then
         local retScale = clamp(absFwd / retAtten, 0, 1)
