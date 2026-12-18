@@ -78,6 +78,49 @@ local function boot(config, localBundle)
     local needClientUI = CLIENT and (player() == owner()) and isBoothEnabled
     local skipUI = (not needClientUI)
     local localConfigVer = tostring(config.ConfigVersion or "2.00")
+    local chipTag = (type(config.meshName) == "string" and config.meshName ~= "") and ("MeshLoader - " .. config.meshName) or "MeshLoader"
+    local myChipId = isValid(chip()) and chip():entIndex() or 0
+    local loggedUpdateKeys = {}
+    local sharedUpdateResult = nil
+
+    local function printOnce(logKey, msg)
+        if not SERVER then return end
+        local now = timer.realtime()
+        if loggedUpdateKeys[logKey] and (now - loggedUpdateKeys[logKey]) < 8 then
+            return
+        end
+        if hook and hook.runRemote then
+            local ok, replies = pcall(hook.runRemote, nil, "MeshLoader.UpdateLog", logKey)
+            if ok and type(replies) == "table" then
+                for _, reply in ipairs(replies) do
+                    if reply[1] == true then
+                        loggedUpdateKeys[logKey] = now
+                        return
+                    end
+                end
+            end
+        end
+        loggedUpdateKeys[logKey] = now
+        print(msg)
+    end
+
+    if SERVER and myChipId > 0 then
+        hook.add("remote", "meshloader_upd_ipc_" .. myChipId, function(sender, senderOwner, action, arg1, arg2)
+            if senderOwner ~= owner() or sender == chip() then return end
+            if action == "MeshLoader.UpdateLog" and type(arg1) == "string" then
+                local t = loggedUpdateKeys[arg1]
+                if t and (timer.realtime() - t) < 8 then
+                    return true
+                end
+            elseif action == "MeshLoader.UpdateResult" and sharedUpdateResult then
+                if (timer.realtime() - sharedUpdateResult.time) < 30
+                    and sharedUpdateResult.base == arg1
+                    and sharedUpdateResult.schema == arg2 then
+                    return sharedUpdateResult.status, sharedUpdateResult.revision, sharedUpdateResult.package, sharedUpdateResult.remoteCfgVer, sharedUpdateResult.reason
+                end
+            end
+        end)
+    end
 
     local function start(compiled)
         config._loaderManagedUpdates = true
@@ -104,10 +147,10 @@ local function boot(config, localBundle)
         end
     end
 
-    local function startLocal(reason)
+    local function startLocal(reason, alwaysPrint)
         if schema ~= LOCAL_CONFIG_SCHEMA then
             if SERVER then
-                print("[MeshLoader] " .. reason .. " Stopped. Local core r" .. LOCAL_REVISION
+                print("[" .. chipTag .. "] " .. reason .. " Stopped. Local core r" .. LOCAL_REVISION
                     .. " requires config schema v" .. LOCAL_CONFIG_SCHEMA .. ", this vehicle uses v" .. schema .. ".")
             end
             return
@@ -115,7 +158,12 @@ local function boot(config, localBundle)
         start(localBundle)
         if SERVER then
             local suffix = (reason and reason ~= "") and (" " .. reason) or ""
-            print("[MeshLoader] Running local core r" .. LOCAL_REVISION .. " (schema v" .. schema .. ", config v" .. localConfigVer .. ")." .. suffix)
+            local msg = "[MeshLoader] Running local core r" .. LOCAL_REVISION .. " (schema v" .. schema .. ", config v" .. localConfigVer .. ")." .. suffix
+            if alwaysPrint then
+                print(msg)
+            else
+                printOnce("local|" .. LOCAL_REVISION .. "|" .. schema .. "|" .. localConfigVer .. "|" .. tostring(reason or ""), msg)
+            end
         end
     end
 
@@ -204,11 +252,11 @@ local function boot(config, localBundle)
         timer.remove(timeoutName)
     end)
 
-    local function useLocal(reason)
+    local function useLocal(reason, alwaysPrint)
         if selected then return end
         selected = true
         timer.remove(timeoutName)
-        startLocal(reason)
+        startLocal(reason, alwaysPrint)
     end
 
     local function checkRemoteConfigVersion(remoteCfgVer)
@@ -216,7 +264,8 @@ local function boot(config, localBundle)
         local rNum = tonumber(remoteCfgVer)
         local lNum = tonumber(localConfigVer)
         if rNum and lNum and rNum > lNum then
-            print("[MeshLoader] Config template update available! Local: v" .. localConfigVer .. " | Latest: v" .. remoteCfgVer)
+            printOnce("cfg|" .. localConfigVer .. "|" .. remoteCfgVer,
+                "[MeshLoader] Config template update available! Local: v" .. localConfigVer .. " | Latest: v" .. remoteCfgVer)
         end
     end
 
@@ -258,10 +307,42 @@ local function boot(config, localBundle)
         send()
     end
 
-    local startDelay = 0.05 + ((isValid(chip()) and chip():entIndex() or 0) % 10) * 0.05
+    local startDelay = 0.05 + (myChipId % 10) * 0.08
     timer.simple(startDelay, function()
         if selected or not isValid(chip()) then return end
-        print("[MeshLoader] Local core r" .. LOCAL_REVISION .. " (schema v" .. schema .. ", config v" .. localConfigVer .. "). Checking for updates...")
+
+        -- Reuse a sibling chip's recently verified update result (avoids duplicate HTTP requests & chat spam on multi-chip cars)
+        if hook and hook.runRemote then
+            local ok, replies = pcall(hook.runRemote, nil, "MeshLoader.UpdateResult", base, schema)
+            if ok and type(replies) == "table" then
+                for _, reply in ipairs(replies) do
+                    local pStatus, pRev, pPkg, pCfgVer, pReason = reply[1], reply[2], reply[3], reply[4], reply[5]
+                    if pStatus == "local" then
+                        checkRemoteConfigVersion(pCfgVer)
+                        sharedUpdateResult = {
+                            time = timer.realtime(), base = base, schema = schema,
+                            status = "local", revision = pRev, package = nil, remoteCfgVer = pCfgVer, reason = pReason
+                        }
+                        return useLocal(pReason or "Core & UI up to date.")
+                    elseif pStatus == "downloaded" and type(pPkg) == "string" then
+                        checkRemoteConfigVersion(pCfgVer)
+                        return compileBundle(pPkg, true, function(compiled)
+                            selected, package = true, pPkg
+                            sharedUpdateResult = {
+                                time = timer.realtime(), base = base, schema = schema,
+                                status = "downloaded", revision = pRev, package = pPkg, remoteCfgVer = pCfgVer
+                            }
+                            start(compiled)
+                            printOnce("dl|" .. tostring(pRev) .. "|" .. schema,
+                                "[MeshLoader] Running downloaded Core/UI r" .. tostring(pRev) .. " (schema v" .. schema .. ").")
+                        end, useLocal)
+                    end
+                end
+            end
+        end
+
+        printOnce("check|" .. LOCAL_REVISION .. "|" .. schema .. "|" .. localConfigVer,
+            "[MeshLoader] Local core r" .. LOCAL_REVISION .. " (schema v" .. schema .. ", config v" .. localConfigVer .. "). Checking for updates...")
         fetch("latest.txt", 160, function(body)
             local fields = body:gmatch("%S+")
             local revision, digest, required, remoteCfgVer = fields(), fields(), fields(), fields()
@@ -273,31 +354,46 @@ local function boot(config, localBundle)
             checkRemoteConfigVersion(remoteCfgVer)
 
             if revisionNumber == LOCAL_REVISION then
+                sharedUpdateResult = {
+                    time = timer.realtime(), base = base, schema = schema,
+                    status = "local", revision = revisionNumber, package = nil, remoteCfgVer = remoteCfgVer, reason = "Core & UI up to date."
+                }
                 return useLocal("Core & UI up to date.")
             end
             if revisionNumber < LOCAL_REVISION then
-                return useLocal("Release host is on r" .. revision .. ".")
+                local msg = "Release host is on r" .. revision .. "."
+                sharedUpdateResult = {
+                    time = timer.realtime(), base = base, schema = schema,
+                    status = "local", revision = revisionNumber, package = nil, remoteCfgVer = remoteCfgVer, reason = msg
+                }
+                return useLocal(msg)
             end
 
             local requiredSchema = parsePositiveInteger(required)
             if not requiredSchema then
-                return useLocal("Skipped r" .. revision .. ". Its manifest has no valid config schema.")
+                return useLocal("Skipped r" .. revision .. ". Its manifest has no valid config schema.", true)
             end
             if requiredSchema ~= schema then
-                return useLocal("Skipped r" .. revision .. ". It requires config schema v" .. required .. ", this vehicle uses v" .. schema .. ".")
+                return useLocal("Skipped r" .. revision .. ". It requires config schema v" .. required .. ", this vehicle uses v" .. schema .. ".", true)
             end
 
-            print("[MeshLoader] New Core/UI release r" .. revision .. " available. Downloading (" .. fmt .. ")...")
+            printOnce("avail|" .. revision .. "|" .. fmt,
+                "[MeshLoader] New Core/UI release r" .. revision .. " available. Downloading (" .. fmt .. ")...")
 
             local function activate(data, detail)
                 if bit.sha256(data) ~= digest then
-                    return useLocal("Release checksum mismatch.")
+                    return useLocal("Release checksum mismatch.", true)
                 end
                 -- Server only needs mesh_loader_core.txt compiled; clients receive the full verified core+UI package.
                 compileBundle(data, true, function(compiled)
                     selected, package = true, data
+                    sharedUpdateResult = {
+                        time = timer.realtime(), base = base, schema = schema,
+                        status = "downloaded", revision = revisionNumber, package = data, remoteCfgVer = remoteCfgVer
+                    }
                     start(compiled)
-                    print("[MeshLoader] Running downloaded Core/UI r" .. revision .. " (schema v" .. schema .. "). " .. detail)
+                    printOnce("dl|" .. revision .. "|" .. schema,
+                        "[MeshLoader] Running downloaded Core/UI r" .. revision .. " (schema v" .. schema .. "). " .. detail)
                 end, useLocal)
             end
 
