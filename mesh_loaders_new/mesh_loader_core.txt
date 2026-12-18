@@ -3,11 +3,18 @@
 --@shared
 --@include mesh_loaders_new/mesh_loader_ui.txt
 
-local Version = "2.26"
+local Version = "2.27"
 
 --[[
 
     Changelog:
+V2.27
+    Multi-Chip Co-Loading, OBJ Group Merging, Material Isolation & Load Reliability:
+    - Added MergeObjGroups = true (default true, global & per-mesh override) to merge multiple o/g/usemtl groups inside each .obj entry into a single mesh/hologram when under Source's single-mesh triangle cap (9,000 tris), dramatically reducing hologram counts with automatic fallback to unmerged parsing
+    - Added IPC-based multi-chip co-loading coordinator (hook.runRemote) so Mesh Loader chips owned by the same player load sequentially (1 active chip at a time per owner on all clients), preventing client CPU quota crashes and ProgressHolo/RT exhaustion when spawning multi-chip or multiple vehicles (opt-out with CoLoad = false)
+    - Fixed cross-vehicle material glitches on respawn/multi-vehicle spawn: fixed out-of-scope client cleanup & shadowed materialCache so created materials and ProgressHolo RenderTargets are properly destroyed, guarded shared fallback materials (models/debug/debugwhite) against mutation, and shared temp files & decoded image textures across chips via IPC
+    - Fixed rare silent load failures: added automatic HTTP retries & timeouts for OBJ/VTF/image downloads, switched OBJ completion tracking to per-chip in-flight counters, added burst-safe server net queuing, and added PVS-safe Base entity index fallback & reconciliation
+
 V2.26
     Cubemaps, EnvMap Shaders & Cleanup:
     - Added configurable CubeMapTexture & DefaultCubeMap support (.vmt materials, direct .vtf cubemap paths, remote .vtf URLs, HDR auto-selection, and automatic fallback when a map has no cubemaps via models/shiny)
@@ -276,33 +283,34 @@ if CLIENT then
         v.ActivePhongMult = phongMult
         v.ActiveEnvMapMult = envMapMult
         
+        local canEditMat = v.mat and not v.isFallbackMat
         if phongBoost ~= nil then
             v.PhongBoost = phongBoost
-            if v.mat and v.mat.setFloat then v.mat:setFloat("$phongboost", tonumber(phongBoost) or 1) end
+            if canEditMat and v.mat.setFloat then v.mat:setFloat("$phongboost", tonumber(phongBoost) or 1) end
         end
         if phongExp ~= nil then
             v.PhongExp = phongExp
-            if v.mat and v.mat.setFloat then v.mat:setFloat("$phongexponent", tonumber(phongExp) or 64) end
+            if canEditMat and v.mat.setFloat then v.mat:setFloat("$phongexponent", tonumber(phongExp) or 64) end
         end
         if rimLightBoost ~= nil then
             v.RimLightBoost = rimLightBoost
-            if v.mat and v.mat.setFloat then v.mat:setFloat("$rimlightboost", tonumber(rimLightBoost) or 0.25) end
+            if canEditMat and v.mat.setFloat then v.mat:setFloat("$rimlightboost", tonumber(rimLightBoost) or 0.25) end
         end
         if rimLightExp ~= nil then
             v.RimLightExp = rimLightExp
-            if v.mat and v.mat.setFloat then v.mat:setFloat("$rimlightexponent", tonumber(rimLightExp) or 4) end
+            if canEditMat and v.mat.setFloat then v.mat:setFloat("$rimlightexponent", tonumber(rimLightExp) or 4) end
         end
         if envMapContrast ~= nil then
             v.EnvMapContrast = envMapContrast
-            if v.mat and v.mat.setFloat then v.mat:setFloat("$envmapcontrast", tonumber(envMapContrast) or 0) end
+            if canEditMat and v.mat.setFloat then v.mat:setFloat("$envmapcontrast", tonumber(envMapContrast) or 0) end
         end
         if envMapSaturation ~= nil then
             v.EnvMapSaturation = envMapSaturation
-            if v.mat and v.mat.setFloat then v.mat:setFloat("$envmapsaturation", tonumber(envMapSaturation) or 1) end
+            if canEditMat and v.mat.setFloat then v.mat:setFloat("$envmapsaturation", tonumber(envMapSaturation) or 1) end
         end
         if envMapFresnel ~= nil then
             v.EnvMapFresnel = envMapFresnel
-            if v.mat and v.mat.setFloat then v.mat:setFloat("$envmapfresnel", tonumber(envMapFresnel) or 1) end
+            if canEditMat and v.mat.setFloat then v.mat:setFloat("$envmapfresnel", tonumber(envMapFresnel) or 1) end
         end
         
         for _, holo in ipairs(spawnedHolograms) do
@@ -333,7 +341,7 @@ if CLIENT then
         v.OriginalPhong = v.OriginalPhong or (v.PhongTint and Vector(v.PhongTint[1], v.PhongTint[2], v.PhongTint[3])) or Vector(1, 1, 1)
         v.OriginalEnvMap = v.OriginalEnvMap or (v.EnvMapShinyness and Vector(v.EnvMapShinyness[1], v.EnvMapShinyness[2], v.EnvMapShinyness[3])) or Vector(0.2, 0.2, 0.2)
 
-        if v.OriginalPhong and v.mat then
+        if v.OriginalPhong and canEditMat then
             local newPhong
             if phongTint then
                 newPhong = Vector((phongTint.r or 255) / 255, (phongTint.g or 255) / 255, (phongTint.b or 255) / 255)
@@ -350,7 +358,7 @@ if CLIENT then
             end
         end
         
-        if v.OriginalEnvMap and v.mat then
+        if v.OriginalEnvMap and canEditMat then
             local newEnvMap
             if envMapTint then
                 newEnvMap = Vector((envMapTint.r or 255) / 255, (envMapTint.g or 255) / 255, (envMapTint.b or 255) / 255)
@@ -370,6 +378,7 @@ if CLIENT then
 
     local function applyMeshMaterialOverrides(v)
         if not v or not v.mat then return end
+        if not v.isFallbackMat then
         if v.mat.setFloat then
             if v.ColorAndAlpha and v.ColorAndAlpha.a then
                 v.mat:setFloat("$alpha", (v.ColorAndAlpha.a or 255) / 255)
@@ -409,6 +418,7 @@ if CLIENT then
                     v.mat:setVector("$envmaptint", v.EnvMapShinyness * eM)
                 end
             end
+        end
         end
         for _, holo in ipairs(spawnedHolograms) do
             if isValid(holo) and holo.MeshConfig == v then
@@ -987,8 +997,170 @@ if CLIENT then
         return true
     end
 
-    local cachedClientSteamID64 = nil
-    local cachedCanWriteTemp = nil
+    local downloadQueue = {}
+    local texQueue = {
+        queue = {},
+        head = 1,
+        tail = 0,
+        active = false,
+        nextHeavyTime = 0,
+        imageCache = {}
+    }
+
+    local clientState = {
+        steamId = nil,
+        canWriteTemp = nil,
+        baseEntIdx = nil,
+        createdMaterials = {},
+        knownTempFiles = {},
+        knownImageTextures = {},
+        warnedMatLimit = false,
+        progressRTName = nil,
+        loadState = "idle",
+        loadHeartbeat = 0,
+        loadWaitStart = 0,
+        startLoadFn = nil,
+        releaseScheduled = false,
+        remoteBound = false,
+        ensureParentReconcileFn = nil
+    }
+
+    function clientState.touchLoadHeartbeat()
+        if clientState.loadState == "active" then
+            clientState.loadHeartbeat = timer.realtime()
+        end
+    end
+
+    function clientState.releaseLoadSlot(immediate)
+        if clientState.loadState ~= "active" and clientState.loadState ~= "queued" then return end
+        local myId = isValid(chip()) and chip():entIndex() or 0
+        if myId > 0 then
+            timer.remove("MeshLoader_LoadQueuePoll_" .. myId)
+        end
+
+        local function finishRelease()
+            if myId > 0 then
+                timer.remove("MeshLoader_LoadReleaseWait_" .. myId)
+            end
+            clientState.releaseScheduled = false
+            if clientState.loadState == "active" or clientState.loadState == "queued" then
+                clientState.loadState = "done"
+                if hook and hook.runRemote then
+                    pcall(hook.runRemote, nil, "MeshLoader.LoadFinished")
+                end
+            end
+        end
+
+        if immediate or not isValid(chip()) then
+            finishRelease()
+            return
+        end
+
+        if clientState.releaseScheduled then return end
+        clientState.releaseScheduled = true
+        local waitStart = timer.realtime()
+        local timerName = "MeshLoader_LoadReleaseWait_" .. myId
+        timer.create(timerName, 0.25, 0, function()
+            if not isValid(chip()) then
+                finishRelease()
+                return
+            end
+            local texIdle = (texQueue.head > texQueue.tail) and (#downloadQueue == 0)
+            local timedOut = (timer.realtime() - waitStart) >= 5.0
+            if texIdle or timedOut then
+                finishRelease()
+            else
+                clientState.touchLoadHeartbeat()
+            end
+        end)
+    end
+
+    function clientState.tryAcquireLoadSlot()
+        if clientState.loadState ~= "queued" then return end
+        if not isValid(chip()) then
+            clientState.loadState = "done"
+            return
+        end
+        local myId = chip():entIndex()
+        local now = timer.realtime()
+        local hasActivePeer = false
+        local hasEarlierQueuedPeer = false
+
+        if hook and hook.runRemote then
+            local ok, replies = pcall(hook.runRemote, nil, "MeshLoader.LoadStatus")
+            if ok and type(replies) == "table" then
+                for _, reply in ipairs(replies) do
+                    local peerId, peerState, peerBeat = reply[1], reply[2], reply[3]
+                    if peerId and peerId ~= myId then
+                        if peerState == "active" then
+                            if (now - (peerBeat or 0)) < 25 then
+                                hasActivePeer = true
+                                break
+                            end
+                        elseif peerState == "queued" and peerId < myId then
+                            if (now - (clientState.loadWaitStart or now)) < 2.5 then
+                                hasEarlierQueuedPeer = true
+                            end
+                        end
+                    end
+                end
+            end
+        end
+
+        if hasActivePeer then
+            clientState.loadWaitStart = now
+            return
+        end
+        if hasEarlierQueuedPeer then
+            return
+        end
+
+        -- Acquire exclusive load slot for this owner's client!
+        clientState.loadState = "active"
+        clientState.loadHeartbeat = now
+        clientState.releaseScheduled = false
+        timer.remove("MeshLoader_LoadQueuePoll_" .. myId)
+
+        local startFn = clientState.startLoadFn
+        clientState.startLoadFn = nil
+        if startFn then
+            startFn()
+        end
+    end
+
+    function clientState.ensureLoadRemoteHook()
+        if clientState.remoteBound or not isValid(chip()) then return end
+        clientState.remoteBound = true
+        local hookName = "MeshLoader_LoadCoord_" .. chip():entIndex()
+        hook.add("remote", hookName, function(sender, senderOwner, action, arg1)
+            if senderOwner ~= owner() then return end
+            if not isValid(chip()) then return end
+            if action == "MeshLoader.LoadStatus" then
+                return chip():entIndex(), clientState.loadState, clientState.loadHeartbeat
+            elseif action == "MeshLoader.LoadFinished" then
+                if clientState.loadState == "queued" then
+                    local stagger = 0.04 + (chip():entIndex() % 10) * 0.01
+                    timer.simple(stagger, clientState.tryAcquireLoadSlot)
+                end
+            elseif action == "MeshLoader.HasTempFile" and type(arg1) == "string" then
+                if clientState.knownTempFiles[arg1] then
+                    return true
+                end
+            elseif action == "MeshLoader.GetImageTex" and type(arg1) == "string" then
+                local cachedTex = clientState.knownImageTextures[arg1]
+                if cachedTex then
+                    return cachedTex
+                end
+            elseif action == "MeshLoader.HoloCount" then
+                local liveCount = 0
+                for _, h in ipairs(spawnedHolograms) do
+                    if isValid(h) then liveCount = liveCount + 1 end
+                end
+                if isValid(chip().ProgressHolo) then liveCount = liveCount + 1 end
+                return chip():entIndex(), (activeConfig and activeConfig.meshName) or "MeshLoader", liveCount
+            end
+        end)
+    end
 
     local function hasCpuBudget(usedFrac, avgFrac, totalFrac)
         local c = chip()
@@ -1006,16 +1178,16 @@ if CLIENT then
     end
 
     local function getClientSteamID64()
-        if cachedClientSteamID64 then return cachedClientSteamID64 end
+        if clientState.steamId then return clientState.steamId end
         local own = owner()
         if isValid(own) and own.getSteamID64 then
-            cachedClientSteamID64 = own:getSteamID64(false)
-            return cachedClientSteamID64
+            clientState.steamId = own:getSteamID64(false)
+            return clientState.steamId
         end
         local ply = player()
         if isValid(ply) and ply.getSteamID64 then
-            cachedClientSteamID64 = ply:getSteamID64(false)
-            return cachedClientSteamID64
+            clientState.steamId = ply:getSteamID64(false)
+            return clientState.steamId
         end
         return "0"
     end
@@ -1026,39 +1198,71 @@ if CLIENT then
     end
 
     local function canWriteTemp()
-        if cachedCanWriteTemp ~= nil then return cachedCanWriteTemp end
+        if clientState.canWriteTemp ~= nil then return clientState.canWriteTemp end
         if not file or not file.writeTemp then
-            cachedCanWriteTemp = false
+            clientState.canWriteTemp = false
             return false
         end
         local ok, res = pcall(hasPermission, "file.writeTemp")
         if ok and res == false then
-            cachedCanWriteTemp = false
+            clientState.canWriteTemp = false
             return false
         end
         local ok2, res2 = pcall(hasPermission, "file.temp")
         if ok2 and res2 == false then
-            cachedCanWriteTemp = false
+            clientState.canWriteTemp = false
             return false
         end
-        cachedCanWriteTemp = true
+        clientState.canWriteTemp = true
         return true
     end
 
     local function safeExistsTemp(fileName)
-        local ok, res = pcall(file.existsTemp, fileName)
-        return ok and res == true
+        if type(fileName) ~= "string" or fileName == "" then return false end
+        local lowerName = fileName:lower()
+        if clientState.knownTempFiles[lowerName] then return true end
+        if file and file.existsTemp then
+            local ok, res = pcall(file.existsTemp, lowerName)
+            if ok and res == true then
+                clientState.knownTempFiles[lowerName] = true
+                return true
+            end
+            if lowerName ~= fileName then
+                local ok2, res2 = pcall(file.existsTemp, fileName)
+                if ok2 and res2 == true then
+                    clientState.knownTempFiles[lowerName] = true
+                    return true
+                end
+            end
+        end
+        if hook and hook.runRemote then
+            local okR, replies = pcall(hook.runRemote, nil, "MeshLoader.HasTempFile", lowerName)
+            if okR and type(replies) == "table" then
+                for _, reply in ipairs(replies) do
+                    if reply[1] == true then
+                        clientState.knownTempFiles[lowerName] = true
+                        return true
+                    end
+                end
+            end
+        end
+        return false
     end
 
     local function safeWriteTemp(fileName, data)
         if not canWriteTemp() then return false end
-        local ok, err = pcall(file.writeTemp, fileName, data)
+        local lowerName = type(fileName) == "string" and fileName:lower() or fileName
+        local ok, err = pcall(file.writeTemp, lowerName, data)
+        if ok and type(lowerName) == "string" then
+            clientState.knownTempFiles[lowerName] = true
+        end
         return ok
     end
 
     local function safeDeleteTemp(fileName)
         if not canWriteTemp() then return false end
-        pcall(file.deleteTemp, fileName)
+        local lowerName = type(fileName) == "string" and fileName:lower() or fileName
+        pcall(file.deleteTemp, lowerName)
     end
 
     local function hashString(str)
@@ -1072,13 +1276,13 @@ if CLIENT then
     local function vtfTempFileName(url)
         local cleanUrl = url:match("^([^?]+)") or url
         local name = cleanUrl:match("([^/]+)%.[vV][tT][fF]") or cleanUrl:match("([^/]+)%.[^.]+$") or "unnamed"
-        return name .. "_" .. hashString(cleanUrl) .. ".vtf"
+        return (name .. "_" .. hashString(cleanUrl) .. ".vtf"):lower()
     end
 
     local function vtfTempPath(url)
         local cleanUrl = url:match("^([^?]+)") or url
         local name = cleanUrl:match("([^/]+)%.[vV][tT][fF]") or cleanUrl:match("([^/]+)%.[^.]+$") or "unnamed"
-        return "../data/sf_filedatatemp/" .. getClientSteamID64() .. "/" .. name .. "_" .. hashString(cleanUrl) .. ".vtf"
+        return "../data/sf_filedatatemp/" .. getClientSteamID64() .. "/" .. (name .. "_" .. hashString(cleanUrl) .. ".vtf"):lower()
     end
 
     local function shouldDownloadMeshImage(v)
@@ -1100,7 +1304,7 @@ if CLIENT then
             local ext = lower:match("%.(png)$") or lower:match("%.(jpg)$") or lower:match("%.(jpeg)$")
             if ext then
                 local name = cleanUrl:match("([^/]+)%.[^.]+$") or "unnamed"
-                local fileName = name .. "_" .. hashString(cleanUrl) .. "." .. ext
+                local fileName = (name .. "_" .. hashString(cleanUrl) .. "." .. ext):lower()
                 return safeExistsTemp(fileName)
             end
             return false
@@ -1111,21 +1315,12 @@ if CLIENT then
     local function imageTempPath(url, ext)
         local cleanUrl = url:match("^([^?]+)") or url
         local name = cleanUrl:match("([^/]+)%.[^.]+$") or "unnamed"
-        return "../data/sf_filedatatemp/" .. getClientSteamID64() .. "/" .. name .. "_" .. hashString(cleanUrl) .. "." .. ext
+        return "../data/sf_filedatatemp/" .. getClientSteamID64() .. "/" .. (name .. "_" .. hashString(cleanUrl) .. "." .. ext):lower()
     end
 
     local pendingVtfDownloads = {}
     local pendingImageDownloads = {}
-    local downloadQueue = {}
     local isPumping = false
-    local texQueue = {
-        queue = {},
-        head = 1,
-        tail = 0,
-        active = false,
-        nextHeavyTime = 0,
-        imageCache = {}
-    }
 
     local function enqueueTextureTask(fn, isHeavy)
         if not fn then return end
@@ -1151,18 +1346,19 @@ if CLIENT then
                     local task = texQueue.queue[texQueue.head]
                     if task and task.heavy then
                         -- Never run heavy PNG/JPG decodes concurrently with OBJ building, and enforce cooldown + low CPU avg
-                        if isBuilding or heavyCount >= 1 or now < texQueue.nextHeavyTime or not hasCpuBudget(0.10, 0.15, 0.65) then
+                        if isBuilding or heavyCount >= 1 or now < texQueue.nextHeavyTime or not hasCpuBudget(0.10, 0.18, 0.78) then
                             break
                         end
                         heavyCount = heavyCount + 1
                         texQueue.nextHeavyTime = now + 0.25
                     else
-                        if not hasCpuBudget(0.18, 0.25, 0.75) then break end
+                        if not hasCpuBudget(0.18, 0.28, 0.82) then break end
                     end
                     texQueue.queue[texQueue.head] = nil
                     texQueue.head = texQueue.head + 1
                     if task and task.fn then
                         pcall(task.fn)
+                        clientState.touchLoadHeartbeat()
                     end
                     ran = ran + 1
                     if ran >= 3 then break end
@@ -1183,7 +1379,8 @@ if CLIENT then
             if onReady then onReady(nil) end
             return
         end
-        local entry = texQueue.imageCache[path]
+        local keyPath = type(path) == "string" and path:lower() or path
+        local entry = texQueue.imageCache[keyPath]
         if entry then
             if entry.state == "ready" then
                 enqueueTextureTask(function()
@@ -1201,8 +1398,26 @@ if CLIENT then
             end
         end
 
+        -- Check if another live MeshLoader chip already decoded this exact image into Source Engine
+        if hook and hook.runRemote and type(keyPath) == "string" then
+            local okR, replies = pcall(hook.runRemote, nil, "MeshLoader.GetImageTex", keyPath)
+            if okR and type(replies) == "table" then
+                for _, reply in ipairs(replies) do
+                    if reply[1] then
+                        local peerTex = reply[1]
+                        texQueue.imageCache[keyPath] = { state = "ready", tex = peerTex, callbacks = {} }
+                        clientState.knownImageTextures[keyPath] = peerTex
+                        enqueueTextureTask(function()
+                            if isValid(chip()) and onReady then onReady(peerTex) end
+                        end, false)
+                        return
+                    end
+                end
+            end
+        end
+
         entry = { state = "loading", tex = nil, callbacks = { onReady } }
-        texQueue.imageCache[path] = entry
+        texQueue.imageCache[keyPath] = entry
 
         enqueueTextureTask(function()
             if not isValid(chip()) then return end
@@ -1214,6 +1429,9 @@ if CLIENT then
             end
             entry.tex = tex
             entry.state = tex and "ready" or "error"
+            if tex and type(keyPath) == "string" then
+                clientState.knownImageTextures[keyPath] = tex
+            end
             local cbs = entry.callbacks
             entry.callbacks = {}
             for _, cb in ipairs(cbs) do
@@ -1277,39 +1495,114 @@ if CLIENT then
         pendingVtfDownloads[url] = { callback }
 
         table.insert(downloadQueue, function()
-            safeDeleteTemp(fileName)
-            http.get(url,
-                function(data)
+            if safeExistsTemp(fileName) then
+                local cbs = pendingVtfDownloads[url] or {}
+                pendingVtfDownloads[url] = nil
+                markDownloadCompleted(url)
+                markTextureLoaded(url)
+                clientState.touchLoadHeartbeat()
+                for _, cb in ipairs(cbs) do
+                    if cb then
+                        enqueueTextureTask(function()
+                            if isValid(chip()) then cb(tempPath) end
+                        end, false)
+                    end
+                end
+                pumpDownloadQueue()
+                return
+            end
+
+            local attempts = 0
+            local function fetchVtf()
+                if safeExistsTemp(fileName) then
                     local cbs = pendingVtfDownloads[url] or {}
                     pendingVtfDownloads[url] = nil
                     markDownloadCompleted(url)
                     markTextureLoaded(url)
+                    clientState.touchLoadHeartbeat()
+                    for _, cb in ipairs(cbs) do
+                        if cb then
+                            enqueueTextureTask(function()
+                                if isValid(chip()) then cb(tempPath) end
+                            end, false)
+                        end
+                    end
+                    pumpDownloadQueue()
+                    return
+                end
 
-                    if data and #data > 0 then
-                        safeWriteTemp(fileName, data)
-                        timer.simple(0.3, function()
-                            if isValid(chip()) then
-                                for _, cb in ipairs(cbs) do
-                                    if cb then
-                                        enqueueTextureTask(function()
-                                            if isValid(chip()) then cb(tempPath) end
-                                        end, false)
+                http.get(url,
+                    function(data)
+                        if data and #data > 0 then
+                            local cbs = pendingVtfDownloads[url] or {}
+                            pendingVtfDownloads[url] = nil
+                            markDownloadCompleted(url)
+                            markTextureLoaded(url)
+                            clientState.touchLoadHeartbeat()
+                            safeWriteTemp(fileName, data)
+                            timer.simple(0.3, function()
+                                if isValid(chip()) then
+                                    for _, cb in ipairs(cbs) do
+                                        if cb then
+                                            enqueueTextureTask(function()
+                                                if isValid(chip()) then cb(tempPath) end
+                                            end, false)
+                                        end
                                     end
                                 end
-                            end
-                        end)
-                        timer.simple(1.5, function()
-                            if isValid(chip()) then
-                                for _, cb in ipairs(cbs) do
-                                    if cb then
-                                        enqueueTextureTask(function()
-                                            if isValid(chip()) then cb(tempPath) end
-                                        end, false)
+                            end)
+                            timer.simple(1.5, function()
+                                if isValid(chip()) then
+                                    for _, cb in ipairs(cbs) do
+                                        if cb then
+                                            enqueueTextureTask(function()
+                                                if isValid(chip()) then cb(tempPath) end
+                                            end, false)
+                                        end
                                     end
                                 end
+                            end)
+                            pumpDownloadQueue()
+                        elseif attempts < 1 then
+                            attempts = attempts + 1
+                            timer.simple(1.0, function()
+                                if isValid(chip()) then
+                                    table.insert(downloadQueue, fetchVtf)
+                                    pumpDownloadQueue()
+                                end
+                            end)
+                            pumpDownloadQueue()
+                        else
+                            local cbs = pendingVtfDownloads[url] or {}
+                            pendingVtfDownloads[url] = nil
+                            markDownloadCompleted(url)
+                            markTextureLoaded(url)
+                            for _, cb in ipairs(cbs) do
+                                if cb then
+                                    enqueueTextureTask(function()
+                                        if isValid(chip()) then cb(nil) end
+                                    end, false)
+                                end
                             end
-                        end)
-                    else
+                            pumpDownloadQueue()
+                        end
+                    end,
+                    function(err)
+                        if attempts < 1 then
+                            attempts = attempts + 1
+                            timer.simple(1.0, function()
+                                if isValid(chip()) then
+                                    table.insert(downloadQueue, fetchVtf)
+                                    pumpDownloadQueue()
+                                end
+                            end)
+                            pumpDownloadQueue()
+                            return
+                        end
+                        local cbs = pendingVtfDownloads[url] or {}
+                        pendingVtfDownloads[url] = nil
+                        markDownloadCompleted(url)
+                        markTextureLoaded(url)
                         for _, cb in ipairs(cbs) do
                             if cb then
                                 enqueueTextureTask(function()
@@ -1317,24 +1610,11 @@ if CLIENT then
                                 end, false)
                             end
                         end
+                        pumpDownloadQueue()
                     end
-                    pumpDownloadQueue()
-                end,
-                function(err)
-                    local cbs = pendingVtfDownloads[url] or {}
-                    pendingVtfDownloads[url] = nil
-                    markDownloadCompleted(url)
-                    markTextureLoaded(url)
-                    for _, cb in ipairs(cbs) do
-                        if cb then
-                            enqueueTextureTask(function()
-                                if isValid(chip()) then cb(nil) end
-                            end, false)
-                        end
-                    end
-                    pumpDownloadQueue()
-                end
-            )
+                )
+            end
+            fetchVtf()
         end)
 
         pumpDownloadQueue()
@@ -1360,7 +1640,7 @@ if CLIENT then
         end
         
         local name = cleanUrl:match("([^/]+)%.[^.]+$") or "unnamed"
-        local fileName = name .. "_" .. hashString(cleanUrl) .. "." .. ext
+        local fileName = (name .. "_" .. hashString(cleanUrl) .. "." .. ext):lower()
         local tempPath = imageTempPath(url, ext)
 
         if not canWriteTemp() then
@@ -1389,28 +1669,103 @@ if CLIENT then
         pendingImageDownloads[url] = { callback }
 
         table.insert(downloadQueue, function()
-            safeDeleteTemp(fileName)
-            http.get(url,
-                function(data)
+            if safeExistsTemp(fileName) then
+                local cbs = pendingImageDownloads[url] or {}
+                pendingImageDownloads[url] = nil
+                markDownloadCompleted(url)
+                markTextureLoaded(url)
+                clientState.touchLoadHeartbeat()
+                for _, cb in ipairs(cbs) do
+                    if cb then
+                        enqueueTextureTask(function()
+                            if isValid(chip()) then cb(tempPath) end
+                        end, false)
+                    end
+                end
+                pumpDownloadQueue()
+                return
+            end
+
+            local attempts = 0
+            local function fetchImg()
+                if safeExistsTemp(fileName) then
                     local cbs = pendingImageDownloads[url] or {}
                     pendingImageDownloads[url] = nil
                     markDownloadCompleted(url)
                     markTextureLoaded(url)
+                    clientState.touchLoadHeartbeat()
+                    for _, cb in ipairs(cbs) do
+                        if cb then
+                            enqueueTextureTask(function()
+                                if isValid(chip()) then cb(tempPath) end
+                            end, false)
+                        end
+                    end
+                    pumpDownloadQueue()
+                    return
+                end
 
-                    if data and #data > 0 then
-                        safeWriteTemp(fileName, data)
-                        timer.simple(0.1, function()
-                            if isValid(chip()) then
-                                for _, cb in ipairs(cbs) do
-                                    if cb then
-                                        enqueueTextureTask(function()
-                                            if isValid(chip()) then cb(tempPath) end
-                                        end, false)
+                http.get(url,
+                    function(data)
+                        if data and #data > 0 then
+                            local cbs = pendingImageDownloads[url] or {}
+                            pendingImageDownloads[url] = nil
+                            markDownloadCompleted(url)
+                            markTextureLoaded(url)
+                            clientState.touchLoadHeartbeat()
+                            safeWriteTemp(fileName, data)
+                            timer.simple(0.1, function()
+                                if isValid(chip()) then
+                                    for _, cb in ipairs(cbs) do
+                                        if cb then
+                                            enqueueTextureTask(function()
+                                                if isValid(chip()) then cb(tempPath) end
+                                            end, false)
+                                        end
                                     end
                                 end
+                            end)
+                            pumpDownloadQueue()
+                        elseif attempts < 1 then
+                            attempts = attempts + 1
+                            timer.simple(1.0, function()
+                                if isValid(chip()) then
+                                    table.insert(downloadQueue, fetchImg)
+                                    pumpDownloadQueue()
+                                end
+                            end)
+                            pumpDownloadQueue()
+                        else
+                            local cbs = pendingImageDownloads[url] or {}
+                            pendingImageDownloads[url] = nil
+                            markDownloadCompleted(url)
+                            markTextureLoaded(url)
+                            for _, cb in ipairs(cbs) do
+                                if cb then
+                                    enqueueTextureTask(function()
+                                        if isValid(chip()) then cb(nil) end
+                                    end, false)
+                                end
                             end
-                        end)
-                    else
+                            pumpDownloadQueue()
+                        end
+                    end,
+                    function(err)
+                        if attempts < 1 then
+                            attempts = attempts + 1
+                            timer.simple(1.0, function()
+                                if isValid(chip()) then
+                                    table.insert(downloadQueue, fetchImg)
+                                    pumpDownloadQueue()
+                                end
+                            end)
+                            pumpDownloadQueue()
+                            return
+                        end
+                        local cbs = pendingImageDownloads[url] or {}
+                        pendingImageDownloads[url] = nil
+                        markDownloadCompleted(url)
+                        markTextureLoaded(url)
                         for _, cb in ipairs(cbs) do
                             if cb then
                                 enqueueTextureTask(function()
@@ -1418,24 +1773,11 @@ if CLIENT then
                                 end, false)
                             end
                         end
+                        pumpDownloadQueue()
                     end
-                    pumpDownloadQueue()
-                end,
-                function(err)
-                    local cbs = pendingImageDownloads[url] or {}
-                    pendingImageDownloads[url] = nil
-                    markDownloadCompleted(url)
-                    markTextureLoaded(url)
-                    for _, cb in ipairs(cbs) do
-                        if cb then
-                            enqueueTextureTask(function()
-                                if isValid(chip()) then cb(nil) end
-                            end, false)
-                        end
-                    end
-                    pumpDownloadQueue()
-                end
-            )
+                )
+            end
+            fetchImg()
         end)
 
         pumpDownloadQueue()
@@ -1873,12 +2215,30 @@ if CLIENT then
 
     net.receive("sendBase", function()
         local ent = net.readEntity()
+        local okIdx, entIdx = pcall(net.readUInt, 16)
+        if okIdx and entIdx and entIdx > 0 then
+            clientState.baseEntIdx = entIdx
+        elseif isValid(ent) then
+            clientState.baseEntIdx = ent:entIndex()
+        end
+
+        if not isValid(ent) and clientState.baseEntIdx and clientState.baseEntIdx > 0 then
+            local resolved = entity(clientState.baseEntIdx)
+            if isValid(resolved) then ent = resolved end
+        end
+
         base = isValid(ent) and ent or chip()
 
         for i, holo in ipairs(spawnedHolograms) do
             updateHoloTransforms(holo)
         end
         refreshFixAnglesRefs()
+
+        if base == chip() and clientState.baseEntIdx and isValid(chip()) and clientState.baseEntIdx ~= chip():entIndex() then
+            if clientState.ensureParentReconcileFn then
+                clientState.ensureParentReconcileFn()
+            end
+        end
     end)
     
     net.receive("sendMeshParent", function()
@@ -1985,7 +2345,7 @@ if CLIENT then
         -- Apply Texture and Material Properties
         local v = holo.MeshConfig
         local mat = v.mat
-        if mat then
+        if mat and not v.isFallbackMat then
             if mat.setTexture then
                 mat:setTexture("$basetexture", textureToSet or v.OriginalTexture or "models/debug/debugwhite")
             end
@@ -2252,9 +2612,17 @@ if CLIENT then
         local statsTag = " [" .. totalToSpawn .. "M / " .. texStr .. " / " .. matStr .. "]"
 
         local parentReconcileStarted = false
+        local function needsBaseReconcile()
+            return isValid(chip())
+                and clientState.baseEntIdx
+                and clientState.baseEntIdx > 0
+                and clientState.baseEntIdx ~= chip():entIndex()
+                and base == chip()
+        end
+
         local function ensureParentReconcileTimer()
             if parentReconcileStarted then return end
-            if #parentedHolograms == 0 and #fixAnglesHolos == 0 then return end
+            if #parentedHolograms == 0 and #fixAnglesHolos == 0 and not needsBaseReconcile() then return end
             parentReconcileStarted = true
             timer.create("meshLocalParentReconcile", 1.5, 0, function()
                 if not isValid(chip()) then
@@ -2263,6 +2631,20 @@ if CLIENT then
                     return
                 end
                 if not hasCpuBudget(0.30, 0.45, 0.80) then return end
+
+                -- Reconcile PVS-delayed base entity if base fell back to chip() earlier
+                if needsBaseReconcile() then
+                    local resolvedBase = entity(clientState.baseEntIdx)
+                    if isValid(resolvedBase) then
+                        base = resolvedBase
+                        for _, holo in ipairs(spawnedHolograms) do
+                            if isValid(holo) then
+                                updateHoloTransforms(holo)
+                            end
+                        end
+                        refreshFixAnglesRefs()
+                    end
+                end
                 
                 -- Refresh refs for any active FixAngles holograms
                 if #fixAnglesHolos > 0 then
@@ -2283,12 +2665,13 @@ if CLIENT then
                         end
                     end
                 end
-                if #parentedHolograms == 0 and #fixAnglesHolos == 0 then
+                if #parentedHolograms == 0 and #fixAnglesHolos == 0 and not needsBaseReconcile() then
                     timer.remove("meshLocalParentReconcile")
                     parentReconcileStarted = false
                 end
             end)
         end
+        clientState.ensureParentReconcileFn = ensureParentReconcileTimer
 
         local function finishSpawning(suffix)
             progressData.spawning = false
@@ -2296,6 +2679,7 @@ if CLIENT then
             net.start("requestBase")
             net.send()
             ensureParentReconcileTimer()
+            clientState.releaseLoadSlot(false)
         end
 
         local function spawnNextMesh()
@@ -2317,6 +2701,7 @@ if CLIENT then
             local holomesh = item.holomesh
 
             spawned = spawned + 1
+            clientState.touchLoadHeartbeat()
 
             progressData.spawnedMeshes = spawned
             progressData.spawnProgress = spawned / totalToSpawn
@@ -2336,39 +2721,88 @@ if CLIENT then
                 assignedParentName = nil
             end
 
-            local canCreateHolo = (not hologram.canSpawn) or hologram.canSpawn()
-            if not canCreateHolo then
-                -- Only free the temporary progress hologram if we ACTUALLY hit the total hologram cap (not burst rate)
-                local atCap = (hologram.hologramsLeft and hologram.hologramsLeft() <= 0) or false
-                if atCap and isValid(chip().ProgressHolo) then
-                    chip().ProgressHolo:remove()
-                    chip().ProgressHolo = nil
-                    canCreateHolo = (not hologram.canSpawn) or hologram.canSpawn()
+            -- If we already entered burst backoff, wait for canSpawn() before calling hologram.create again
+            if item._inBurstBackoff and hologram.canSpawn and not hologram.canSpawn() then
+                item._burstRetries = (item._burstRetries or 0) + 1
+                if item._burstRetries <= 60 then
+                    table.insert(spawnQueue, 1, item)
+                    spawned = spawned - 1
+                    clientState.touchLoadHeartbeat()
+                    timer.simple(0.35, spawnNextMesh)
+                    return
                 end
             end
 
-            local okHolo, holo = false, nil
-            if canCreateHolo then
-                okHolo, holo = pcall(hologram.create, base:getPos(), base:getAngles(), "models/Combine_Helicopter/helicopter_bomb01.mdl")
-            end
+            local okHolo, holo = pcall(hologram.create, base:getPos(), base:getAngles(), "models/Combine_Helicopter/helicopter_bomb01.mdl")
             if not okHolo or not isValid(holo) then
-                item._holoRetries = (item._holoRetries or 0) + 1
-                if item._holoRetries <= 5 then
-                    -- Re-queue briefly in case other chips' temporary progress holograms are about to despawn
-                    table.insert(spawnQueue, 1, item)
-                    spawned = spawned - 1
-                    timer.simple(0.5, spawnNextMesh)
+                local errMsg = (type(holo) == "table" and holo.message) and tostring(holo.message) or tostring(holo or "")
+                local errStr = errMsg:lower()
+                local isBurstErr = errStr:find("burst", 1, true) or errStr:find("often", 1, true) or errStr:find("fast", 1, true) or errStr:find("rate", 1, true)
+                local isHardLimit = (not isBurstErr) and (errStr:find("limit", 1, true) or errStr:find("quota", 1, true) or errStr:find("max", 1, true))
+
+                if isBurstErr then
+                    item._inBurstBackoff = true
+                    item._burstRetries = (item._burstRetries or 0) + 1
+                    if item._burstRetries <= 60 then
+                        table.insert(spawnQueue, 1, item)
+                        spawned = spawned - 1
+                        clientState.touchLoadHeartbeat()
+                        timer.simple(0.35, spawnNextMesh)
+                        return
+                    end
+                elseif isHardLimit then
+                    -- Reclaim temporary ProgressHolo once to free 1 slot and try one more time
+                    if isValid(chip().ProgressHolo) then
+                        chip().ProgressHolo:remove()
+                        chip().ProgressHolo = nil
+                        okHolo, holo = pcall(hologram.create, base:getPos(), base:getAngles(), "models/Combine_Helicopter/helicopter_bomb01.mdl")
+                        if not okHolo then
+                            errMsg = (type(holo) == "table" and holo.message) and tostring(holo.message) or tostring(holo or "")
+                        end
+                    end
+                    if not okHolo or not isValid(holo) then
+                        if player() == owner() then
+                            local mlTotal = 0
+                            local parts = {}
+                            if hook and hook.runRemote then
+                                local okC, reps = pcall(hook.runRemote, nil, "MeshLoader.HoloCount")
+                                if okC and type(reps) == "table" then
+                                    for _, r in ipairs(reps) do
+                                        local cId, cName, cCnt = r[1], r[2], tonumber(r[3]) or 0
+                                        mlTotal = mlTotal + cCnt
+                                        parts[#parts + 1] = tostring(cName) .. "#" .. tostring(cId) .. "=" .. cCnt
+                                    end
+                                end
+                            end
+                            print(R, "[MeshLoader] Hologram limit reached at " .. math.max(0, spawned - 1) .. "/" .. totalToSpawn .. " (" .. errMsg .. ")")
+                            if #parts > 0 then
+                                print(Color(255, 200, 0), "[MeshLoader] Client holo audit — MeshLoader total: " .. mlTotal .. " (" .. table.concat(parts, ", ") .. ") | Other SF chips (e.g. skidmarks/other cars): ~" .. math.max(0, 200 - mlTotal))
+                            end
+                        end
+                        finishSpawning(" - Holo Limit (" .. math.max(0, spawned - 1) .. "/" .. totalToSpawn .. ")")
+                        return
+                    end
+                end
+
+                if not okHolo or not isValid(holo) then
+                    item._holoRetries = (item._holoRetries or 0) + 1
+                    if item._holoRetries <= 5 then
+                        table.insert(spawnQueue, 1, item)
+                        spawned = spawned - 1
+                        clientState.touchLoadHeartbeat()
+                        timer.simple(0.5, spawnNextMesh)
+                        return
+                    end
+                    if player() == owner() then
+                        print(R, "[MeshLoader] Skipped mesh " .. item.meshIndex .. " (submesh " .. item.submeshIndex .. "): " .. errMsg)
+                    end
+                    if #spawnQueue > 0 then
+                        timer.simple(math.max(meshSpawnDelay, 0.02), spawnNextMesh)
+                    else
+                        finishSpawning(" - Complete (Partial)")
+                    end
                     return
                 end
-                if debugPrints then
-                    print(R, "[MeshLoader] Skipped mesh ", item.meshIndex, " (submesh ", item.submeshIndex, "): hologram limit reached.")
-                end
-                if #spawnQueue > 0 then
-                    timer.simple(math.max(meshSpawnDelay, 0.02), spawnNextMesh)
-                else
-                    finishSpawning(" - Complete (Holo Limit)")
-                end
-                return
             end
             holo.MeshTargetParentName = assignedParentName
             holo.MeshConfig = v
@@ -2471,7 +2905,7 @@ if CLIENT then
 
         buildThread = coroutine.wrap(function()
             local builtCount = 0
-            local materialCache = {}
+            materialCache = {}
             local builtObjCache = {}
             local textureCountCache = {}
             local uniqueMaterials = 0
@@ -2580,7 +3014,13 @@ if CLIENT then
             local function safeCreateMaterial(shaderName)
                 local ok, mat = pcall(material.create, shaderName or "VertexLitGeneric")
                 if ok and mat and mat.setUndefined then
+                    clientState.createdMaterials[mat] = true
                     return mat, true
+                end
+                if not clientState.warnedMatLimit and player() == owner() then
+                    clientState.warnedMatLimit = true
+                    local matErr = (type(mat) == "table" and mat.message) and tostring(mat.message) or tostring(mat)
+                    print(R, "[MeshLoader] Material limit reached (", matErr, ") — falling back to untextured material for remaining slots.")
                 end
                 -- Material limit reached: safely fall back to read-only engine material without stealing/mutating active materials
                 local okL, lMat = pcall(material.load, "models/debug/debugwhite")
@@ -2625,6 +3065,7 @@ if CLIENT then
                         -- Reuse existing material (only if NO TextureSwaps are present)
                         v.mat = cachedEntry.mat
                         v.SharedMaterial = cachedEntry.mat
+                        v.isFallbackMat = false
                         v.isIsolatedMaterial = false
                         v.isolatedMat = nil
                         v.OriginalTexture = cachedEntry.originalTexture
@@ -3066,13 +3507,14 @@ if CLIENT then
                         end
                     end
 
-                    if mat and mat.setMatrix then
+                    if isNewCustomMat and mat and mat.setMatrix then
                         local textureMatrix = Matrix()
                         textureMatrix:setScale(Vector(v.TextureScale, v.TextureScale, 1))
                         mat:setMatrix("$basetexturetransform", textureMatrix)
                     end
                     v.mat = mat
                     v.SharedMaterial = mat
+                    v.isFallbackMat = not isNewCustomMat
                     v.isIsolatedMaterial = false
                     v.isolatedMat = nil
                     
@@ -3089,6 +3531,7 @@ if CLIENT then
                 else
                     v.mat = material.load(v.Material)
                     v.SharedMaterial = v.mat
+                    v.isFallbackMat = true
                     v.isIsolatedMaterial = false
                     v.isolatedMat = nil
                 end
@@ -3099,7 +3542,15 @@ if CLIENT then
                 end
 
                 if v.meshData and #v.meshData > 0 then
-                    local cachedObj = v.mdl and builtObjCache[v.mdl]
+                    local shouldMergeGroups = true
+                    if activeConfig and activeConfig.MergeObjGroups == false then
+                        shouldMergeGroups = false
+                    end
+                    if v.MergeObjGroups ~= nil then
+                        shouldMergeGroups = (v.MergeObjGroups == true)
+                    end
+                    local objCacheKey = v.mdl and ((shouldMergeGroups and "M:" or "R:") .. v.mdl) or nil
+                    local cachedObj = objCacheKey and builtObjCache[objCacheKey]
                     if cachedObj and cachedObj.raw == v.meshData then
                         v.meshBounds = cachedObj.bounds
                         v.holoMeshes = cachedObj.holoMeshes
@@ -3163,7 +3614,7 @@ if CLIENT then
                             if not found then break end
                             local nl = scanVertexLine(found + 3)
                             scannedVerts = scannedVerts + 1
-                            if scannedVerts % 128 == 0 and not hasCpuBudget(0.10, 0.15, 0.65) then
+                            if scannedVerts % 128 == 0 and not hasCpuBudget(0.12, 0.18, 0.78) then
                                 coroutine.yield(false)
                             end
                             if not nl then break end
@@ -3178,10 +3629,111 @@ if CLIENT then
                             }
                         end
 
+                        -- Optional zero-regex OBJ group merger: combines multiple o/g/usemtl groups inside one entry
+                        -- into a single mesh/hologram when under Source's single-IMesh vertex cap (~9,000 tris safety limit)
+                        local parseData = rawData
+                        local didMerge = false
+                        if shouldMergeGroups then
+                            local chunks = {}
+                            local chunkStart = 1
+                            local lineStart = 1
+                            local groupHeaders = 0
+                            local estTris = 0
+                            local linesChecked = 0
+                            local tooLarge = false
+
+                            while lineStart <= dataLen do
+                                local nl = string.find(rawData, "\n", lineStart, true)
+                                local lineEnd = nl and (nl - 1) or dataLen
+                                local p = lineStart
+                                while p <= lineEnd do
+                                    local b = rawData:byte(p)
+                                    if b ~= 32 and b ~= 9 then break end
+                                    p = p + 1
+                                end
+                                if p <= lineEnd then
+                                    local b1 = rawData:byte(p)
+                                    local isGroupSplit = false
+                                    if b1 == 111 or b1 == 103 then -- 'o' or 'g'
+                                        if p == lineEnd then
+                                            isGroupSplit = true
+                                        else
+                                            local b2 = rawData:byte(p + 1)
+                                            if b2 == 32 or b2 == 9 or b2 == 13 then
+                                                isGroupSplit = true
+                                            end
+                                        end
+                                    elseif b1 == 117 and (p + 5) <= lineEnd and rawData:sub(p, p + 5) == "usemtl" then
+                                        if (p + 5) == lineEnd then
+                                            isGroupSplit = true
+                                        else
+                                            local b7 = rawData:byte(p + 6)
+                                            if b7 == 32 or b7 == 9 or b7 == 13 then
+                                                isGroupSplit = true
+                                            end
+                                        end
+                                    elseif b1 == 102 and p < lineEnd then -- 'f'
+                                        local b2 = rawData:byte(p + 1)
+                                        if b2 == 32 or b2 == 9 then
+                                            local tokens = 0
+                                            local fp = p + 2
+                                            local inTok = false
+                                            while fp <= lineEnd do
+                                                local fb = rawData:byte(fp)
+                                                if fb > 32 then
+                                                    if not inTok then
+                                                        tokens = tokens + 1
+                                                        inTok = true
+                                                    end
+                                                else
+                                                    inTok = false
+                                                end
+                                                fp = fp + 1
+                                            end
+                                            if tokens >= 3 then
+                                                estTris = estTris + (tokens - 2)
+                                                if estTris > 9000 then
+                                                    tooLarge = true
+                                                    break
+                                                end
+                                            end
+                                        end
+                                    end
+
+                                    if isGroupSplit then
+                                        groupHeaders = groupHeaders + 1
+                                        if lineStart > chunkStart then
+                                            chunks[#chunks + 1] = rawData:sub(chunkStart, lineStart - 1)
+                                        end
+                                        chunkStart = nl and (nl + 1) or (dataLen + 1)
+                                    end
+                                end
+
+                                linesChecked = linesChecked + 1
+                                if linesChecked % 512 == 0 and not hasCpuBudget(0.12, 0.18, 0.78) then
+                                    coroutine.yield(false)
+                                end
+                                if not nl then break end
+                                lineStart = nl + 1
+                            end
+
+                            if not tooLarge and groupHeaders >= 2 then
+                                if chunkStart <= dataLen then
+                                    chunks[#chunks + 1] = rawData:sub(chunkStart, dataLen)
+                                end
+                                parseData = "g merged\n" .. table.concat(chunks)
+                                didMerge = true
+                            end
+                        end
+
                         -- Always start mesh.createFromObj on a fresh low-CPU tick so it never stacks with material/bounds work
                         coroutine.yield(false)
 
-                        local ok, meshTable = pcall(mesh.createFromObj, rawData, true)
+                        local ok, meshTable = pcall(mesh.createFromObj, parseData, true)
+                        if (not ok or type(meshTable) ~= "table" or not next(meshTable)) and didMerge then
+                            coroutine.yield(false)
+                            ok, meshTable = pcall(mesh.createFromObj, rawData, true)
+                        end
                         if ok and type(meshTable) == "table" then
                             v.holoMeshes = {}
                             for name, holomesh in pairs(meshTable) do
@@ -3192,8 +3744,8 @@ if CLIENT then
 
                             if success then
                                 builtCount = builtCount + 1
-                                if v.mdl then
-                                    builtObjCache[v.mdl] = {
+                                if objCacheKey then
+                                    builtObjCache[objCacheKey] = {
                                         raw = rawData,
                                         bounds = v.meshBounds,
                                         holoMeshes = v.holoMeshes,
@@ -3279,14 +3831,16 @@ if CLIENT then
                 return
             end
             local steps = 0
-            while steps < 4 and hasCpuBudget(0.12, 0.15, 0.65) do
+            while steps < 4 and hasCpuBudget(0.14, 0.18, 0.78) do
                 steps = steps + 1
+                clientState.touchLoadHeartbeat()
                 local callOk, res, texCounts, matCounts = pcall(buildThread)
                 if not callOk then
                     print(R, "[MeshLoader] Build error: ", tostring(res))
                     progressData.building = false
                     buildThread = nil
                     hook.remove("think", "build")
+                    clientState.releaseLoadSlot(true)
                     return
                 end
                 if res == true then
@@ -3315,6 +3869,9 @@ if CLIENT then
         local failCount = 0
         local urlToMeshes = {}
         local requestQueue = {}
+        local retryCounts = {}
+        local inFlight = 0
+        local pendingRetries = 0
 
         downloadStatus.total = #meshes
         downloadStatus.completed = 0
@@ -3325,6 +3882,7 @@ if CLIENT then
         progressData.totalMeshes = #meshes
         progressData.downloadedMeshes = 0
         progressData.downloadProgress = 0
+        clientState.touchLoadHeartbeat()
 
         for k, v in ipairs(meshes) do
             if not urlToMeshes[v.mdl] then
@@ -3336,6 +3894,7 @@ if CLIENT then
         end
 
         local function processQueue()
+            if not isValid(chip()) then return end
             progressData.downloadedMeshes = downloadCount
             progressData.downloadProgress = #meshes > 0 and (downloadCount / #meshes) or 1
 
@@ -3354,10 +3913,29 @@ if CLIENT then
                     print(W, "Downloading mesh file ", G, meshFileName, W, " for ", G, #meshList, W, " mesh entries") 
                 end
 
-                http.get(url, function(data)
-                    if data[1] == "<" or data[1] == "{" then
-                        failCount = failCount + #meshList
-                        if debugPrints then print(true, W, "Failed to download mesh ", G, meshFileName, W, ": ", R, "Invalid format") end
+                inFlight = inFlight + 1
+                local reqDone = false
+                local function finishReq(isOk, data, err)
+                    if reqDone then return end
+                    reqDone = true
+                    inFlight = math.max(0, inFlight - 1)
+                    clientState.touchLoadHeartbeat()
+                    if not isOk or not data or #data == 0 or data[1] == "<" or data[1] == "{" then
+                        if (retryCounts[url] or 0) < 1 then
+                            retryCounts[url] = (retryCounts[url] or 0) + 1
+                            pendingRetries = pendingRetries + 1
+                            if debugPrints then print(W, "Retrying mesh download ", G, meshFileName, W, " (", R, tostring(err or "Invalid format"), W, ") in 1.0s...") end
+                            timer.simple(1.0, function()
+                                pendingRetries = math.max(0, pendingRetries - 1)
+                                if isValid(chip()) then
+                                    table.insert(requestQueue, url)
+                                    processQueue()
+                                end
+                            end)
+                        else
+                            failCount = failCount + #meshList
+                            if debugPrints then print(true, W, "Failed to download mesh ", G, meshFileName, W, ": ", R, tostring(err or "Invalid format")) end
+                        end
                     else
                         for _, entry in ipairs(meshList) do
                             entry.mesh.meshData = data
@@ -3366,17 +3944,30 @@ if CLIENT then
                         if debugPrints then print(W, "Successfully downloaded mesh ", G, meshFileName, W, ", size: ", G, math.round(#data / 1048576, 3) .. "mb") end
                     end
                     processQueue()
+                end
+
+                -- Safety timeout in case an HTTP request stalls without invoking either callback
+                timer.simple(15.0, function()
+                    if not reqDone and isValid(chip()) then
+                        finishReq(false, nil, "HTTP timeout (15s)")
+                    end
+                end)
+
+                http.get(url, function(data)
+                    finishReq(true, data, nil)
                 end, function(err)
-                    failCount = failCount + #meshList
-                    if debugPrints then print(true, W, "HTTP error for mesh ", G, meshFileName, W, ": ", R, err) end
-                    processQueue()
+                    finishReq(false, nil, err)
                 end)
                 activeRequests = activeRequests + 1
             end
         end
 
         timer.create("downloadMeshes", 0.1, 0, function()
-            if #requestQueue == 0 and http.getActiveRequests() == 0 then
+            if not isValid(chip()) then
+                timer.remove("downloadMeshes")
+                return
+            end
+            if #requestQueue == 0 and inFlight == 0 and pendingRetries == 0 then
                 timer.remove("downloadMeshes")
                 if downloadCount > 0 then
                     if debugPrints then print(W, "All available meshes downloaded: ", G, downloadCount, "/", #meshes) end
@@ -3385,6 +3976,7 @@ if CLIENT then
                 else
                     if debugPrints then print(true, W, "Failed to download any meshes!") end
                     progressData.downloading = false
+                    clientState.releaseLoadSlot(true)
                 end
             else
                 processQueue()
@@ -3395,6 +3987,7 @@ if CLIENT then
     local function initClient(config)
         -- Allow checking version (owner-only, once per client session, delayed so it doesn't compete with mesh/texture downloads)
         local function checkVersionOnSpawn(cfg)
+            if cfg._loaderManagedUpdates then return end
             if not cfg.AllowCheckVersion then return end
             if player() ~= owner() then return end
             if _G.MeshLoaderVersionChecked then return end
@@ -3590,8 +4183,18 @@ if CLIENT then
         end
         
         -- Clear tables to prevent accumulation on re-init
-        cachedClientSteamID64 = nil
-        cachedCanWriteTemp = nil
+        clientState.steamId = nil
+        clientState.canWriteTemp = nil
+        clientState.baseEntIdx = nil
+        for mat in pairs(clientState.createdMaterials) do
+            if mat and mat.destroy then pcall(function() mat:destroy() end) end
+        end
+        clientState.createdMaterials = {}
+        clientState.warnedMatLimit = false
+        if clientState.progressRTName and render and render.destroyRenderTarget then
+            pcall(render.destroyRenderTarget, clientState.progressRTName)
+            clientState.progressRTName = nil
+        end
         fixAnglesHolos = {}
         parentedHolograms = {}
         wheelBlurHolos = {}
@@ -3748,7 +4351,7 @@ if CLIENT then
                 end
             end
             for _, meshConfig in ipairs(config.meshes) do
-                if meshConfig.UseEnvMapSpecularReflections then
+                if meshConfig.UseEnvMapSpecularReflections and not meshConfig.isFallbackMat then
                     local entry, ok = resolveMeshCubemap(meshConfig, sources)
                     if entry then
                         cachedResolvedCubemap = entry
@@ -4064,8 +4667,8 @@ if CLIENT then
         net.send()
         
         checkVersionOnSpawn(config)
-        downloadMeshes(config.debugPrints, config.meshes, buildMeshes, config.meshName, config.meshSpawnDelay, config.showMeshSpawnProgress, config.offsetPos, config.offsetAngle, config.globalScale, config.downloadStatus, config.progressData, config.W, config.R, config.G)
 
+        local startProgressDisplay = nil
         if config.showProgressDisplay then
             local font = getSafeFont("Roboto", 64, 400, true, "CloseCaption_Bold")
             local smallFont = getSafeFont("Roboto", 32, 400, true, "Trebuchet24")
@@ -4203,6 +4806,7 @@ if CLIENT then
                     if isValid(chip()) then
                         chip().ProgressRTMat = rtMat
                     end
+                    clientState.progressRTName = rtName
 
                     chip().ProgressHolo = holo
                     holo:setParent(entity)
@@ -4458,6 +5062,13 @@ if CLIENT then
                         if not config.progressData.downloading and not config.progressData.building and not config.progressData.spawning then
                             holo:remove()
                             if rtMat and rtMat.destroy then pcall(function() rtMat:destroy() end) end
+                            if isValid(chip()) then chip().ProgressRTMat = nil end
+                            if render and render.destroyRenderTarget then
+                                pcall(render.destroyRenderTarget, rtName)
+                            end
+                            if clientState.progressRTName == rtName then
+                                clientState.progressRTName = nil
+                            end
                             hook.remove("think", "meshLoaderProgressHoloThink_" .. chip():entIndex())
                             hook.remove("renderoffscreen", "meshLoaderProgressRTUpdate_" .. chip():entIndex())
                             return
@@ -4490,13 +5101,41 @@ if CLIENT then
                         end
                     end)
                 end
-                createProgressHoloDisplay()
+                startProgressDisplay = createProgressHoloDisplay
             else
-                startFallback3DProgress()
+                startProgressDisplay = startFallback3DProgress
             end
 
             if player() == owner() then
                 enableHud(nil, true)
+            end
+        end
+
+        local function beginChipLoad()
+            if not isValid(chip()) then return end
+            downloadMeshes(config.debugPrints, config.meshes, buildMeshes, config.meshName, config.meshSpawnDelay, config.showMeshSpawnProgress, config.offsetPos, config.offsetAngle, config.globalScale, config.downloadStatus, config.progressData, config.W, config.R, config.G)
+            if startProgressDisplay then
+                startProgressDisplay()
+            end
+        end
+
+        clientState.ensureLoadRemoteHook()
+        if config.CoLoad == false then
+            clientState.loadState = "active"
+            clientState.loadHeartbeat = timer.realtime()
+            beginChipLoad()
+        else
+            local myId = isValid(chip()) and chip():entIndex() or 0
+            clientState.loadState = "queued"
+            clientState.loadWaitStart = timer.realtime()
+            clientState.startLoadFn = beginChipLoad
+            setName("Mesh Loader - Queued - " .. (config.meshName or "Vehicle"))
+            if myId > 0 then
+                timer.create("MeshLoader_LoadQueuePoll_" .. myId, 0.4, 0, clientState.tryAcquireLoadSlot)
+                local initialDelay = 0.06 + (myId % 12) * 0.015
+                timer.simple(initialDelay, clientState.tryAcquireLoadSlot)
+            else
+                clientState.tryAcquireLoadSlot()
             end
         end
 
@@ -4569,7 +5208,7 @@ if CLIENT then
                                         if shouldBlur ~= wb.isBlurred then
                                             wb.isBlurred = shouldBlur
                                             local mat = wb.cfg.mat
-                                            if mat and mat.setTexture then
+                                            if mat and not wb.cfg.isFallbackMat and mat.setTexture then
                                                 mat:setTexture("$basetexture", shouldBlur and wb.cfg.preloadedWheelBlur or (wb.cfg.OriginalTexture or "models/debug/debugwhite"))
                                             end
                                         end
@@ -4593,6 +5232,7 @@ if CLIENT then
                         local shaderName = v.Shader or "VertexLitGeneric"
                         local ok, mat = pcall(material.create, shaderName)
                         if not ok or not mat or not mat.setUndefined then return nil end
+                        clientState.createdMaterials[mat] = true
 
                         mat:setUndefined("$basetexture")
                         mat:setUndefined("$bumpmap")
@@ -5129,6 +5769,52 @@ if CLIENT then
                     end
     end
 
+    hook.add("removed", "MeshLoaderClientCleanup", function()
+        if isValid(chip()) and isValid(chip().ProgressHolo) then
+            chip().ProgressHolo:remove()
+        end
+        if isValid(chip()) and chip().ProgressRTMat and chip().ProgressRTMat.destroy then
+            pcall(function() chip().ProgressRTMat:destroy() end)
+            chip().ProgressRTMat = nil
+        end
+        if clientState.progressRTName and render and render.destroyRenderTarget then
+            pcall(render.destroyRenderTarget, clientState.progressRTName)
+            clientState.progressRTName = nil
+        end
+        if isValid(chip()) then
+            local cId = chip():entIndex()
+            timer.remove("MeshLoader_LoadQueuePoll_" .. cId)
+            timer.remove("MeshLoader_LoadReleaseWait_" .. cId)
+            if _G.MeshLoaderRegistry then
+                _G.MeshLoaderRegistry[cId] = nil
+            end
+        end
+        if clientState.loadState == "active" or clientState.loadState == "queued" then
+            clientState.loadState = "done"
+            if hook and hook.runRemote then
+                pcall(hook.runRemote, nil, "MeshLoader.LoadFinished")
+            end
+        end
+        if activeConfig and activeConfig.meshes then
+            for _, m in ipairs(activeConfig.meshes) do
+                if m.isolatedMat and m.isolatedMat.destroy then
+                    pcall(function() m.isolatedMat:destroy() end)
+                    m.isolatedMat = nil
+                end
+            end
+        end
+        if clientState.createdMaterials then
+            for mat in pairs(clientState.createdMaterials) do
+                if mat and mat.destroy then
+                    pcall(function() mat:destroy() end)
+                end
+            end
+            clientState.createdMaterials = {}
+        clientState.warnedMatLimit = false
+        end
+        materialCache = {}
+    end)
+
     _G.MeshLoaderCore = {
         mirror = mirror,
         initClient = initClient,
@@ -5281,6 +5967,54 @@ else -- SERVER
         return vehicleSet, entityList, vId
     end
 
+    local serverNetQueue = { items = {}, head = 1, tail = 0, active = false }
+    local function enqueueServerNet(fn)
+        if not fn then return end
+        serverNetQueue.tail = serverNetQueue.tail + 1
+        serverNetQueue.items[serverNetQueue.tail] = { fn = fn, retries = 0 }
+        if not serverNetQueue.active and isValid(chip()) then
+            serverNetQueue.active = true
+            local timerName = "MeshLoader_ServerNetQueue_" .. chip():entIndex()
+            timer.create(timerName, 0.08, 0, function()
+                if not isValid(chip()) then
+                    timer.remove(timerName)
+                    serverNetQueue.active = false
+                    serverNetQueue.items = {}
+                    serverNetQueue.head = 1
+                    serverNetQueue.tail = 0
+                    return
+                end
+                local sent = 0
+                while serverNetQueue.head <= serverNetQueue.tail and sent < 3 do
+                    if net.getBytesLeft() < 128 then break end
+                    local job = serverNetQueue.items[serverNetQueue.head]
+                    local ok, err = pcall(job.fn)
+                    if ok then
+                        serverNetQueue.items[serverNetQueue.head] = nil
+                        serverNetQueue.head = serverNetQueue.head + 1
+                        sent = sent + 1
+                    else
+                        local errMsg = (type(err) == "table" and err.message) and tostring(err.message) or tostring(err or "")
+                        if errMsg:lower():find("burst", 1, true) and job.retries < 25 then
+                            job.retries = job.retries + 1
+                            break
+                        else
+                            serverNetQueue.items[serverNetQueue.head] = nil
+                            serverNetQueue.head = serverNetQueue.head + 1
+                        end
+                    end
+                end
+                if serverNetQueue.head > serverNetQueue.tail then
+                    serverNetQueue.items = {}
+                    serverNetQueue.head = 1
+                    serverNetQueue.tail = 0
+                    serverNetQueue.active = false
+                    timer.remove(timerName)
+                end
+            end)
+        end
+    end
+
     local lastSentVehicleCount = -1
     local lastSentVehicleId = -1
     local function sendVehicleConstrainedEntities(ply, force)
@@ -5290,7 +6024,6 @@ else -- SERVER
         if ply and ply ~= own then return end
         local targetPly = ply or own
         if not isValid(targetPly) then return end
-        if net.getBytesLeft() < 128 then return end
         local _, rawEntityList, vId = getVehicleEntities(force)
         vId = tonumber(vId) or 0
         local entityList = {}
@@ -5306,16 +6039,23 @@ else -- SERVER
             lastSentVehicleCount = #entityList
             lastSentVehicleId = vId
         end
-        net.start("sendVehicleConstrainedEntities")
-        net.writeUInt(vId, 16)
-        net.writeUInt(#entityList, 16)
-        for _, ent in ipairs(entityList) do
-            if isValid(ent) then
+        enqueueServerNet(function()
+            if not isValid(targetPly) then return end
+            local validList = {}
+            for _, ent in ipairs(entityList) do
+                if isValid(ent) then
+                    validList[#validList + 1] = ent
+                end
+            end
+            net.start("sendVehicleConstrainedEntities")
+            net.writeUInt(vId, 16)
+            net.writeUInt(#validList, 16)
+            for _, ent in ipairs(validList) do
                 net.writeEntity(ent)
                 net.writeUInt(ent:entIndex(), 16)
             end
-        end
-        net.send(targetPly)
+            net.send(targetPly)
+        end)
     end
 
     local function isLookingAtVehicle(ply)
@@ -6048,20 +6788,32 @@ else -- SERVER
     end)
 
     net.receive("requestBase", function(_, ply)
+        if not isValid(ply) then return end
         local currentBase = wire.ports.Base
         if not isValid(currentBase) then currentBase = chip() end
-        net.start("sendBase")
-        net.writeEntity(currentBase)
-        net.send(ply)
+        enqueueServerNet(function()
+            if not isValid(ply) then return end
+            local b = isValid(currentBase) and currentBase or chip()
+            if not isValid(b) then return end
+            net.start("sendBase")
+            net.writeEntity(b)
+            net.writeUInt(b:entIndex(), 16)
+            net.send(ply)
+        end)
         
         for _, parentName in ipairs(trackedParentEntities) do
             local parentEnt = wire.ports[parentName]
             if isValid(parentEnt) then
-                net.start("sendMeshParent")
-                net.writeString(parentName)
-                net.writeEntity(parentEnt)
-                net.writeUInt(parentEnt:entIndex(), 16)
-                net.send(ply)
+                local pNameCopy = parentName
+                local pEntCopy = parentEnt
+                enqueueServerNet(function()
+                    if not isValid(ply) or not isValid(pEntCopy) then return end
+                    net.start("sendMeshParent")
+                    net.writeString(pNameCopy)
+                    net.writeEntity(pEntCopy)
+                    net.writeUInt(pEntCopy:entIndex(), 16)
+                    net.send(ply)
+                end)
             end
         end
 
@@ -6072,119 +6824,143 @@ else -- SERVER
         for _, inputName in ipairs(trackedNormalInputs) do
             local currentVal = wire.ports[inputName] or 0
             if currentVal ~= 0 then
-                if inputName:sub(1, 5) == "Part_" then
-                    local pName = inputName:sub(6)
-                    local vInt = math.floor(currentVal + 0.5)
-                    net.start("syncMeshPart")
-                    net.writeString(pName)
-                    net.writeInt(vInt, 8)
-                    net.send(ply)
+                local inCopy = inputName
+                local valCopy = currentVal
+                if inCopy:sub(1, 5) == "Part_" then
+                    local pName = inCopy:sub(6)
+                    local vInt = math.floor(valCopy + 0.5)
+                    enqueueServerNet(function()
+                        if not isValid(ply) then return end
+                        net.start("syncMeshPart")
+                        net.writeString(pName)
+                        net.writeInt(vInt, 8)
+                        net.send(ply)
+                    end)
                 else
-                    net.start("sendMeshSwap")
-                    net.writeString(inputName)
-                    net.writeFloat(currentVal)
-                    net.send(ply)
+                    enqueueServerNet(function()
+                        if not isValid(ply) then return end
+                        net.start("sendMeshSwap")
+                        net.writeString(inCopy)
+                        net.writeFloat(valCopy)
+                        net.send(ply)
+                    end)
                 end
             end
         end
 
         for sName, val in pairs(serverStoredSwaps) do
-            net.start("sendMeshSwap")
-            net.writeString(sName)
-            net.writeFloat(val)
-            net.send(ply)
+            local sCopy, vCopy = sName, val
+            enqueueServerNet(function()
+                if not isValid(ply) then return end
+                net.start("sendMeshSwap")
+                net.writeString(sCopy)
+                net.writeFloat(vCopy)
+                net.send(ply)
+            end)
         end
 
         for pName, vNum in pairs(serverStoredParts) do
-            net.start("syncMeshPart")
-            net.writeString(pName)
-            net.writeInt(vNum, 8)
-            net.send(ply)
+            local pCopy, vCopy = pName, vNum
+            enqueueServerNet(function()
+                if not isValid(ply) then return end
+                net.start("syncMeshPart")
+                net.writeString(pCopy)
+                net.writeInt(vCopy, 8)
+                net.send(ply)
+            end)
         end
         
         for cmd, state in pairs(serverStoredColors) do
-            net.start("syncMeshColor")
-            net.writeString(cmd)
-            net.writeUInt(state.color.r, 8)
-            net.writeUInt(state.color.g, 8)
-            net.writeUInt(state.color.b, 8)
-            net.writeUInt(state.color.a, 8)
-            
-            if state.phongTint then
-                net.writeBool(true)
-                net.writeUInt(state.phongTint.r, 8)
-                net.writeUInt(state.phongTint.g, 8)
-                net.writeUInt(state.phongTint.b, 8)
-            else
-                net.writeBool(false)
-            end
-            
-            if state.envMapTint then
-                net.writeBool(true)
-                net.writeUInt(state.envMapTint.r, 8)
-                net.writeUInt(state.envMapTint.g, 8)
-                net.writeUInt(state.envMapTint.b, 8)
-            else
-                net.writeBool(false)
-            end
-            
-            net.writeFloat(state.phongMult or 1)
-            net.writeFloat(state.envMapMult or 1)
-            net.writeFloat(state.phongBoost or 1)
-            net.writeUInt(math.clamp(math.floor(state.phongExp or 64), 1, 2048), 12)
-            net.writeFloat(state.rimLightBoost or 0.25)
-            net.writeUInt(math.clamp(math.floor(state.rimLightExp or 4), 1, 2048), 12)
-            net.writeFloat(state.envMapContrast ~= nil and state.envMapContrast or 1)
-            net.writeFloat(state.envMapSaturation ~= nil and state.envMapSaturation or 1)
-            net.writeFloat(state.envMapFresnel ~= nil and state.envMapFresnel or 1)
-            net.send(ply)
+            local cmdCopy, stCopy = cmd, state
+            enqueueServerNet(function()
+                if not isValid(ply) or not stCopy or not stCopy.color then return end
+                net.start("syncMeshColor")
+                net.writeString(cmdCopy)
+                net.writeUInt(stCopy.color.r, 8)
+                net.writeUInt(stCopy.color.g, 8)
+                net.writeUInt(stCopy.color.b, 8)
+                net.writeUInt(stCopy.color.a, 8)
+                
+                if stCopy.phongTint then
+                    net.writeBool(true)
+                    net.writeUInt(stCopy.phongTint.r, 8)
+                    net.writeUInt(stCopy.phongTint.g, 8)
+                    net.writeUInt(stCopy.phongTint.b, 8)
+                else
+                    net.writeBool(false)
+                end
+                
+                if stCopy.envMapTint then
+                    net.writeBool(true)
+                    net.writeUInt(stCopy.envMapTint.r, 8)
+                    net.writeUInt(stCopy.envMapTint.g, 8)
+                    net.writeUInt(stCopy.envMapTint.b, 8)
+                else
+                    net.writeBool(false)
+                end
+                
+                net.writeFloat(stCopy.phongMult or 1)
+                net.writeFloat(stCopy.envMapMult or 1)
+                net.writeFloat(stCopy.phongBoost or 1)
+                net.writeUInt(math.clamp(math.floor(stCopy.phongExp or 64), 1, 2048), 12)
+                net.writeFloat(stCopy.rimLightBoost or 0.25)
+                net.writeUInt(math.clamp(math.floor(stCopy.rimLightExp or 4), 1, 2048), 12)
+                net.writeFloat(stCopy.envMapContrast ~= nil and stCopy.envMapContrast or 1)
+                net.writeFloat(stCopy.envMapSaturation ~= nil and stCopy.envMapSaturation or 1)
+                net.writeFloat(stCopy.envMapFresnel ~= nil and stCopy.envMapFresnel or 1)
+                net.send(ply)
+            end)
         end
 
         for meshIdx, st in pairs(serverStoredSubmeshes) do
-            net.start("syncSubmesh")
-            net.writeUInt(meshIdx, 16)
-            local hasTransform = (st.offsetPos ~= nil)
-            net.writeBool(hasTransform)
-            if hasTransform then
-                net.writeVector(st.offsetPos)
-                net.writeAngle(st.offsetAngle)
-                net.writeVector(st.scale)
-            end
-            local hasMat = (st.color ~= nil)
-            net.writeBool(hasMat)
-            if hasMat then
-                net.writeUInt(st.color.r, 8)
-                net.writeUInt(st.color.g, 8)
-                net.writeUInt(st.color.b, 8)
-                net.writeUInt(st.color.a, 8)
-                local hasPT = (st.phongTint ~= nil)
-                net.writeBool(hasPT)
-                if hasPT then
-                    net.writeUInt(st.phongTint.r, 8)
-                    net.writeUInt(st.phongTint.g, 8)
-                    net.writeUInt(st.phongTint.b, 8)
+            local idxCopy, stCopy = meshIdx, st
+            enqueueServerNet(function()
+                if not isValid(ply) or not stCopy then return end
+                net.start("syncSubmesh")
+                net.writeUInt(idxCopy, 16)
+                local hasTransform = (stCopy.offsetPos ~= nil)
+                net.writeBool(hasTransform)
+                if hasTransform then
+                    net.writeVector(stCopy.offsetPos)
+                    net.writeAngle(stCopy.offsetAngle)
+                    net.writeVector(stCopy.scale)
                 end
-                local hasET = (st.envMapTint ~= nil)
-                net.writeBool(hasET)
-                if hasET then
-                    net.writeUInt(st.envMapTint.r, 8)
-                    net.writeUInt(st.envMapTint.g, 8)
-                    net.writeUInt(st.envMapTint.b, 8)
+                local hasMat = (stCopy.color ~= nil)
+                net.writeBool(hasMat)
+                if hasMat then
+                    net.writeUInt(stCopy.color.r, 8)
+                    net.writeUInt(stCopy.color.g, 8)
+                    net.writeUInt(stCopy.color.b, 8)
+                    net.writeUInt(stCopy.color.a, 8)
+                    local hasPT = (stCopy.phongTint ~= nil)
+                    net.writeBool(hasPT)
+                    if hasPT then
+                        net.writeUInt(stCopy.phongTint.r, 8)
+                        net.writeUInt(stCopy.phongTint.g, 8)
+                        net.writeUInt(stCopy.phongTint.b, 8)
+                    end
+                    local hasET = (stCopy.envMapTint ~= nil)
+                    net.writeBool(hasET)
+                    if hasET then
+                        net.writeUInt(stCopy.envMapTint.r, 8)
+                        net.writeUInt(stCopy.envMapTint.g, 8)
+                        net.writeUInt(stCopy.envMapTint.b, 8)
+                    end
+                    net.writeFloat(stCopy.phongMult or 1)
+                    net.writeFloat(stCopy.envMapMult or 1)
+                    net.writeFloat(stCopy.phongBoost or 1)
+                    net.writeUInt(math.clamp(math.floor(stCopy.phongExp or 64), 1, 2048), 12)
+                    net.writeFloat(stCopy.rimLightBoost or 0.25)
+                    net.writeUInt(math.clamp(math.floor(stCopy.rimLightExp or 4), 1, 2048), 12)
+                    net.writeBool(stCopy.hidden or false)
+                    net.writeBool(stCopy.suppressLighting or false)
+                    net.writeBool(stCopy.isIsolatedMaterial == true)
+                    net.writeFloat(stCopy.envMapContrast ~= nil and stCopy.envMapContrast or 1)
+                    net.writeFloat(stCopy.envMapSaturation ~= nil and stCopy.envMapSaturation or 1)
+                    net.writeFloat(stCopy.envMapFresnel ~= nil and stCopy.envMapFresnel or 1)
                 end
-                net.writeFloat(st.phongMult or 1)
-                net.writeFloat(st.envMapMult or 1)
-                net.writeFloat(st.phongBoost or 1)
-                net.writeUInt(math.clamp(math.floor(st.phongExp or 64), 1, 2048), 12)
-                net.writeFloat(st.rimLightBoost or 0.25)
-                net.writeUInt(math.clamp(math.floor(st.rimLightExp or 4), 1, 2048), 12)
-                net.writeBool(st.hidden or false)
-                net.writeBool(st.suppressLighting or false)
-                net.writeBool(st.isIsolatedMaterial == true)
-                net.writeFloat(st.envMapContrast ~= nil and st.envMapContrast or 1)
-                net.writeFloat(st.envMapSaturation ~= nil and st.envMapSaturation or 1)
-                net.writeFloat(st.envMapFresnel ~= nil and st.envMapFresnel or 1)
-            end
-            net.send(ply)
+                net.send(ply)
+            end)
         end
     end)
     local nextMonitor = 0
@@ -6228,24 +7004,34 @@ else -- SERVER
                 lastChips = currentChips
                 lastChipsCount = 0
             end
-            net.start("sendBase")
-            net.writeEntity(isValid(currentBase) and currentBase or chip())
-            net.send(find.allPlayers())
+            local baseToSend = isValid(currentBase) and currentBase or chip()
+            enqueueServerNet(function()
+                local b = isValid(baseToSend) and baseToSend or chip()
+                if not isValid(b) then return end
+                net.start("sendBase")
+                net.writeEntity(b)
+                net.writeUInt(b:entIndex(), 16)
+                net.send(find.allPlayers())
+            end)
             needSendConstrained = true
         end
         
         for _, parentName in ipairs(trackedParentEntities) do
-            if net.getBytesLeft() < 64 then break end
             local currentEnt = wire.ports[parentName]
             if currentEnt ~= lastParentEntities[parentName] then
                 lastParentEntities[parentName] = currentEnt
                 
+                local pNameCopy = parentName
                 local entToSend = isValid(currentEnt) and currentEnt or chip()
-                net.start("sendMeshParent")
-                net.writeString(parentName)
-                net.writeEntity(entToSend)
-                net.writeUInt(entToSend:entIndex(), 16)
-                net.send(find.allPlayers())
+                enqueueServerNet(function()
+                    local e = isValid(entToSend) and entToSend or chip()
+                    if not isValid(e) then return end
+                    net.start("sendMeshParent")
+                    net.writeString(pNameCopy)
+                    net.writeEntity(e)
+                    net.writeUInt(e:entIndex(), 16)
+                    net.send(find.allPlayers())
+                end)
             end
         end
 
@@ -6254,7 +7040,6 @@ else -- SERVER
         end
         
         for _, inputName in ipairs(trackedNormalInputs) do
-            if net.getBytesLeft() < 64 then break end
             local currentVal = wire.ports[inputName] or 0
             local lastVal = lastNormalInputs[inputName] or 0
             
@@ -6273,19 +7058,25 @@ else -- SERVER
             if shouldUpdate then
                 lastNormalInputs[inputName] = currentVal
                 
-                if inputName:sub(1, 5) == "Part_" then
-                    local pName = inputName:sub(6)
-                    local vInt = math.floor(currentVal + 0.5)
+                local inCopy = inputName
+                local valCopy = currentVal
+                if inCopy:sub(1, 5) == "Part_" then
+                    local pName = inCopy:sub(6)
+                    local vInt = math.floor(valCopy + 0.5)
                     serverStoredParts[pName:lower()] = vInt
-                    net.start("syncMeshPart")
-                    net.writeString(pName)
-                    net.writeInt(vInt, 8)
-                    net.send(find.allPlayers())
+                    enqueueServerNet(function()
+                        net.start("syncMeshPart")
+                        net.writeString(pName)
+                        net.writeInt(vInt, 8)
+                        net.send(find.allPlayers())
+                    end)
                 else
-                    net.start("sendMeshSwap")
-                    net.writeString(inputName)
-                    net.writeFloat(currentVal)
-                    net.send(find.allPlayers())
+                    enqueueServerNet(function()
+                        net.start("sendMeshSwap")
+                        net.writeString(inCopy)
+                        net.writeFloat(valCopy)
+                        net.send(find.allPlayers())
+                    end)
                 end
             end
         end
@@ -6299,37 +7090,6 @@ else -- SERVER
     }
 end
 hook.add("removed", "stopStreams", function()
-    if CLIENT then
-        if isValid(chip()) and isValid(chip().ProgressHolo) then
-            chip().ProgressHolo:remove()
-        end
-        if isValid(chip()) and chip().ProgressRTMat and chip().ProgressRTMat.destroy then
-            pcall(function() chip().ProgressRTMat:destroy() end)
-            chip().ProgressRTMat = nil
-        end
-        if isValid(chip()) then
-            local cId = chip():entIndex()
-            if _G.MeshLoaderRegistry then
-                _G.MeshLoaderRegistry[cId] = nil
-            end
-        end
-        if activeConfig and activeConfig.meshes then
-            for _, m in ipairs(activeConfig.meshes) do
-                if m.isolatedMat and m.isolatedMat.destroy then
-                    pcall(function() m.isolatedMat:destroy() end)
-                    m.isolatedMat = nil
-                end
-            end
-        end
-        if materialCache then
-            for _, entry in pairs(materialCache) do
-                if entry and entry.mat and entry.mat.destroy then
-                    pcall(function() entry.mat:destroy() end)
-                end
-            end
-            materialCache = {}
-        end
-    end
     if net.isStreaming() then
         net.cancelStream()
     end

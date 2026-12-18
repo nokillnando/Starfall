@@ -1,11 +1,14 @@
 --@name MeshLoader Config
 --@author [C17] Red Fox
 --@shared
---@include mesh_loaders_new/mesh_loader_core.txt
---@include mesh_loaders_new/mesh_loader_ui.txt
-dofile("mesh_loaders_new/mesh_loader_core.txt")
+--@include mesh_loaders_new/mesh_loader_loader.txt
 
 --[[
+
+V2.22
+    Added Simcade-style auto-updater via mesh_loader_loader.txt (CORE_UPDATE + ConfigSchema / SCHEMA_VERSION)
+    Auto-updates Core & UI on spawn when config schema matches, checks latest config template version, and safely falls back to local files when offline or disabled
+    Added CoLoad = true (sequential multi-chip loading) and MergeObjGroups = true (merges OBJ groups under 9,000 tris to save holograms)
 
 V2.21
     Compatibility updates with Core & UI V2.26
@@ -538,7 +541,13 @@ Now that this has been said, go scroll down
     ]]--
 --############################################################################################################################################
 --Actual things to change
-local ConfigVersion = "2.21"
+local ConfigVersion = "2.22"
+local ConfigSchema = 1 -- Advance only after applying required settings for a breaking config schema change
+local CORE_UPDATE = {
+    enabled = true,
+    baseURL = "https://raw.githubusercontent.com/nokillnando/Starfall/main/mesh_loaders_new/releases", -- The loader appends /latest.txt
+    format  = "source", -- "source" reuses unchanged local Core/UI files via SHA-256 index; "bundle" fetches core.bin
+}
 local meshName = "Body - Main" --Just the chip name when finished
 local globalScale = Vector(1) -- Scale all meshes added by this amount, or add a scale vector to individual meshes
 local offsetPos = Vector(0, 0, 0) -- Offsets are relative to chip/base
@@ -560,6 +569,8 @@ local AllowCheckVersion = true  -- Set to false to disable online version checki
 local UpdateRate = 33           -- Network update frequency (Hz)
 local DownloadImages = true     -- Set to true to bypass texture limits by downloading png/jpg to temp (can also be set per-submesh using DownloadImage = false/true)
 local EnableBooth = true        -- Set to false to disable the booth configurator on this chip (e.g. for auxiliary or wheel chips)
+local CoLoad = true             -- Set to true to load multiple Mesh Loader chips sequentially (1 at a time per owner) to prevent client CPU crashes
+local MergeObjGroups = true     -- Set to true to merge multiple o/g/usemtl groups inside each .obj entry into a single hologram (saves holograms; auto-skips meshes > 9,000 tris; can also be overridden per-mesh with MergeObjGroups = false)
 local CubeMapTexture = "models/shiny"   -- Cubemap to use: "models/shiny" (or "auto") for map cubemaps, "default" to force DefaultCubeMap, a .vmt material, a cubemap .vtf path (e.g. "editor/cubemap"), or a .vtf URL
 local DefaultCubeMap = "engine/defaultcubemap" -- Fallback cubemap when the map has no cubemaps (engine/defaultcubemap) or when CubeMapTexture = "default". Accepts a .vtf path, .vmt material, or .vtf URL
 
@@ -736,46 +747,42 @@ meshes = processMeshesTable(meshes)
 local W, R, G = Color(255, 255, 255), Color(255, 0, 0), Color(0, 255, 0)
 
 --############################################################################################################################################
-if _G.MeshLoaderCore then
-    local configTbl = {
-        AllowCheckVersion = AllowCheckVersion,
-        ConfigVersion = ConfigVersion,
-        UpdateRate = UpdateRate,
-        DownloadImages = DownloadImages,
-        EnableBooth = EnableBooth,
-        CubeMapTexture = CubeMapTexture,
-        DefaultCubeMap = DefaultCubeMap,
-        meshName = meshName,
-        globalScale = globalScale,
-        offsetPos = offsetPos,
-        offsetAngle = offsetAngle,
-        renderBounds = renderBounds,
-        meshSpawnDelay = meshSpawnDelay,
-        showMeshSpawnProgress = showMeshSpawnProgress,
-        debugPrints = debugPrints,
-        showProgressDisplay = showProgressDisplay,
-        progressDisplayType = progressDisplayType,
-        progressDisplayHeight = progressDisplayHeight,
-        progressDisplayPos = progressDisplayPos,
-        progressDisplayScale = progressDisplayScale,
-        progressDisplayColor = progressDisplayColor,
-        progressDisplayColor2 = progressDisplayColor2,
-        progressDisplayBgColor = progressDisplayBgColor,
-        meshes = meshes,
-        downloadStatus = downloadStatus,
-        progressData = progressData,
-        purgeOwnerTempFiles = _G.PurgeMeshLoaderTempFiles,
-        W = W, R = R, G = G
-    }
-    
-    if CLIENT then
-        _G.MeshLoaderCore.initClient(configTbl)
-    else
-        _G.MeshLoaderCore.initServer(configTbl)
-    end
-else
-    print("Error: MeshLoaderCore not loaded. Make sure mesh_loaders_new/mesh_loader_core.txt is included.")
-end
+local configTbl = {
+    AllowCheckVersion = AllowCheckVersion,
+    ConfigVersion = ConfigVersion,
+    SCHEMA_VERSION = ConfigSchema,
+    CORE_UPDATE = CORE_UPDATE,
+    UpdateRate = UpdateRate,
+    DownloadImages = DownloadImages,
+    EnableBooth = EnableBooth,
+    CoLoad = CoLoad,
+    MergeObjGroups = MergeObjGroups,
+    CubeMapTexture = CubeMapTexture,
+    DefaultCubeMap = DefaultCubeMap,
+    meshName = meshName,
+    globalScale = globalScale,
+    offsetPos = offsetPos,
+    offsetAngle = offsetAngle,
+    renderBounds = renderBounds,
+    meshSpawnDelay = meshSpawnDelay,
+    showMeshSpawnProgress = showMeshSpawnProgress,
+    debugPrints = debugPrints,
+    showProgressDisplay = showProgressDisplay,
+    progressDisplayType = progressDisplayType,
+    progressDisplayHeight = progressDisplayHeight,
+    progressDisplayPos = progressDisplayPos,
+    progressDisplayScale = progressDisplayScale,
+    progressDisplayColor = progressDisplayColor,
+    progressDisplayColor2 = progressDisplayColor2,
+    progressDisplayBgColor = progressDisplayBgColor,
+    meshes = meshes,
+    downloadStatus = downloadStatus,
+    progressData = progressData,
+    purgeOwnerTempFiles = _G.PurgeMeshLoaderTempFiles,
+    W = W, R = R, G = G
+}
+
+require("mesh_loaders_new/mesh_loader_loader.txt")(configTbl)
 
 if CLIENT then
     net.receive("sendMeshToClient", function()

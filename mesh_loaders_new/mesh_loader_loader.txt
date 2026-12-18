@@ -1,0 +1,376 @@
+--@name Mesh Loader Auto-Updater
+--@author [C17] Red Fox
+--@shared
+--@include mesh_loaders_new/mesh_loader_core.txt
+--@include mesh_loaders_new/mesh_loader_ui.txt
+
+-- Updated automatically when build_release.py builds to mesh_loaders_new/releases.
+local LOCAL_REVISION = 1
+-- Bump when core/UI require a new config setting or change an existing setting's meaning.
+-- Backwards-compatible optional settings can keep the same schema.
+local LOCAL_CONFIG_SCHEMA = 1
+local modules = {
+    "mesh_loaders_new/mesh_loader_core.txt",
+    "mesh_loaders_new/mesh_loader_ui.txt",
+}
+
+-- Each record contains a decimal byte count, a newline and the exact source.
+-- Compile modules asynchronously before installing hooks or starting the mesh loader.
+local MAX_BYTES = 4 * 1024 * 1024
+
+local function parsePositiveInteger(value)
+    if not value or #value > 9 or value:find("[^0-9]") then return end
+    local number = tonumber(value)
+    if number and number > 0 then return number end
+end
+
+local function validDigest(value)
+    return value and #value == 64 and not value:find("[^0-9a-f]")
+end
+
+local function validVersionStr(value)
+    return type(value) == "string" and #value > 0 and #value <= 24 and not value:find("[^0-9%.]")
+end
+
+local function compileBundle(data, skipUI, ready, fail)
+    if type(data) ~= "string" or #data > MAX_BYTES then return fail("Invalid package size") end
+    local compiled, pos, index = {}, 1, 1
+    local function compileNext()
+        if not isValid(chip()) then return end
+        local path = modules[index]
+        if not path then
+            if pos ~= #data + 1 then return fail("Unexpected modules in package") end
+            return ready(compiled)
+        end
+        local stop = data:find("\n", pos, true)
+        if not stop or stop - pos > 7 then return fail("Invalid module header") end
+        local size = tonumber(data:sub(pos, stop - 1):match("^%d+$") or "")
+        if not size or size < 1 or stop + size > #data then return fail("Incomplete " .. path) end
+        local isUI = (path == "mesh_loaders_new/mesh_loader_ui.txt")
+        if isUI and skipUI then
+            pos, index = stop + size + 1, index + 1
+            return timer.simple(0, compileNext)
+        end
+        local source = data:sub(stop + 1, stop + size)
+        local fn, err = loadstring(source, path)
+        if not fn then return fail(tostring(err)) end
+        compiled[path], pos, index = fn, stop + size + 1, index + 1
+        timer.simple(0, compileNext)
+    end
+    compileNext()
+end
+
+local function boot(config, localBundle)
+    if type(config) ~= "table" then
+        if SERVER then print("[MeshLoader] Stopped. Missing config table.") end
+        return
+    end
+
+    local schema = config.SCHEMA_VERSION
+    if schema == nil then schema = config.ConfigSchema end
+    if schema == nil then schema = 1 end
+    if type(schema) ~= "number" or schema < 1 or schema > 999999999 or schema ~= math.floor(schema) then
+        if SERVER then print("[MeshLoader] Stopped. ConfigSchema / SCHEMA_VERSION must be a positive integer.") end
+        return
+    end
+
+    local isBoothEnabled = not (config.EnableBooth == false or config.enableBooth == false)
+    local needClientUI = CLIENT and (player() == owner()) and isBoothEnabled
+    local skipUI = (not needClientUI)
+    local localConfigVer = tostring(config.ConfigVersion or "2.00")
+
+    local function start(compiled)
+        config._loaderManagedUpdates = true
+        if compiled then
+            if needClientUI and compiled["mesh_loaders_new/mesh_loader_ui.txt"] then
+                compiled["mesh_loaders_new/mesh_loader_ui.txt"]()
+            end
+            compiled["mesh_loaders_new/mesh_loader_core.txt"]()
+        else
+            if needClientUI then
+                dofile("mesh_loaders_new/mesh_loader_ui.txt")
+            end
+            dofile("mesh_loaders_new/mesh_loader_core.txt")
+        end
+
+        if not _G.MeshLoaderCore then
+            print("[MeshLoader] Error: MeshLoaderCore failed to initialize.")
+            return
+        end
+        if CLIENT then
+            _G.MeshLoaderCore.initClient(config)
+        else
+            _G.MeshLoaderCore.initServer(config)
+        end
+    end
+
+    local function startLocal(reason)
+        if schema ~= LOCAL_CONFIG_SCHEMA then
+            if SERVER then
+                print("[MeshLoader] " .. reason .. " Stopped. Local core r" .. LOCAL_REVISION
+                    .. " requires config schema v" .. LOCAL_CONFIG_SCHEMA .. ", this vehicle uses v" .. schema .. ".")
+            end
+            return
+        end
+        start(localBundle)
+        if SERVER then
+            local suffix = (reason and reason ~= "") and (" " .. reason) or ""
+            print("[MeshLoader] Running local core r" .. LOCAL_REVISION .. " (schema v" .. schema .. ", config v" .. localConfigVer .. ")." .. suffix)
+        end
+    end
+
+    local opt = config.CORE_UPDATE or {}
+    if opt.enabled == false or (opt.enabled == nil and not opt.baseURL) then
+        return startLocal("Auto-update is off.")
+    end
+
+    local reqName = "meshloader_core_request"
+    local repName = "meshloader_core_reply"
+    local reqTimer = "meshloader_core_req_" .. (isValid(chip()) and chip():entIndex() or 0)
+
+    if CLIENT then
+        local busy, started = false, false
+        net.receive(repName, function()
+            if started or busy then return end
+            if not net.readBool() then
+                started = true
+                timer.remove(reqTimer)
+                return startLocal("")
+            end
+            busy = true
+            local ok = pcall(net.readStream, function(data)
+                if not data then
+                    busy = false
+                    return
+                end
+                compileBundle(data, skipUI, function(compiled)
+                    started = true
+                    timer.remove(reqTimer)
+                    start(compiled)
+                end, function(err)
+                    busy = false
+                    started = true
+                    timer.remove(reqTimer)
+                    print("[MeshLoader] Downloaded bundle failed to compile on client (" .. tostring(err) .. "), falling back to local.")
+                    startLocal("")
+                end)
+            end)
+            if not ok then busy = false end
+        end)
+
+        local function sendRequest()
+            if busy or started or not isValid(chip()) then return end
+            pcall(function()
+                if net.getBytesLeft() < 64 then return end
+                net.start(reqName)
+                net.send()
+            end)
+        end
+
+        local stagger = 0.05 + ((isValid(chip()) and chip():entIndex() or 0) % 12) * 0.06
+        timer.simple(stagger, function()
+            sendRequest()
+            if not started and isValid(chip()) then
+                timer.create(reqTimer, 2, 0, sendRequest)
+            end
+        end)
+        hook.add("removed", "meshloader_updater_cl_" .. (isValid(chip()) and chip():entIndex() or 0), function()
+            started = true
+            timer.remove(reqTimer)
+        end)
+        return
+    end
+
+    -- SERVER: fetch manifest, verify SHA-256, compile, and stream verified bundle to clients
+    local selected, package = false, nil
+    local lastSent = setmetatable({}, { __mode = "k" })
+    net.receive(reqName, function(_, ply)
+        if not selected or not isValid(ply) then return end
+        if (lastSent[ply] or -10) + 3 > timer.curtime() then return end
+        if package and not net.canWriteStream() then return end
+        pcall(function()
+            if net.getBytesLeft() < 64 then return end
+            net.start(repName)
+            net.writeBool(package ~= nil)
+            if package then net.writeStream(package, false) end
+            net.send(ply)
+            lastSent[ply] = timer.curtime()
+        end)
+    end)
+
+    local timeoutName = "meshloader_core_timeout_" .. (isValid(chip()) and chip():entIndex() or 0)
+    hook.add("removed", "meshloader_updater_sv_" .. (isValid(chip()) and chip():entIndex() or 0), function()
+        selected = true
+        timer.remove(timeoutName)
+    end)
+
+    local function useLocal(reason)
+        if selected then return end
+        selected = true
+        timer.remove(timeoutName)
+        startLocal(reason)
+    end
+
+    local function checkRemoteConfigVersion(remoteCfgVer)
+        if not validVersionStr(remoteCfgVer) then return end
+        local rNum = tonumber(remoteCfgVer)
+        local lNum = tonumber(localConfigVer)
+        if rNum and lNum and rNum > lNum then
+            print("[MeshLoader] Config template update available! Local: v" .. localConfigVer .. " | Latest: v" .. remoteCfgVer)
+        end
+    end
+
+    local base = (opt.baseURL or ""):gsub("/+$", "")
+    if not base:match("^https://[^/]+") then
+        return useLocal("Set CORE_UPDATE.baseURL to a release directory.")
+    end
+    local fmt = opt.format or "source"
+    if fmt ~= "source" and fmt ~= "bundle" then
+        return useLocal("Unknown release format.")
+    end
+
+    local function fetch(path, limit, accept, onMissing)
+        if selected then return end
+        timer.create(timeoutName, 15, 1, function() useLocal("Timed out fetching " .. path .. ".") end)
+        local function send()
+            if selected or not isValid(chip()) then return end
+            if not http.canRequest() then return timer.simple(0.25, send) end
+            local ok, err = pcall(http.get, base .. "/" .. path, function(body, _, _, code)
+                if selected then return end
+                if code == 404 and onMissing then
+                    timer.remove(timeoutName)
+                    return onMissing()
+                end
+                if code ~= 200 or not body or #body > limit then
+                    return useLocal("Invalid response for " .. path .. ".")
+                end
+                timer.remove(timeoutName)
+                local accepted, reason = pcall(accept, body)
+                if not accepted then
+                    if selected then error(reason) end
+                    useLocal("Could not process " .. path .. ". " .. tostring(reason))
+                end
+            end, function(reason)
+                useLocal("Could not fetch " .. path .. (reason and (". " .. tostring(reason)) or "."))
+            end)
+            if not ok then useLocal(tostring(err)) end
+        end
+        send()
+    end
+
+    local startDelay = 0.05 + ((isValid(chip()) and chip():entIndex() or 0) % 10) * 0.05
+    timer.simple(startDelay, function()
+        if selected or not isValid(chip()) then return end
+        print("[MeshLoader] Local core r" .. LOCAL_REVISION .. " (schema v" .. schema .. ", config v" .. localConfigVer .. "). Checking for updates...")
+        fetch("latest.txt", 160, function(body)
+            local fields = body:gmatch("%S+")
+            local revision, digest, required, remoteCfgVer = fields(), fields(), fields(), fields()
+            local revisionNumber = parsePositiveInteger(revision)
+            if fields() or not revisionNumber or not validDigest(digest) then
+                return useLocal("Invalid release manifest.")
+            end
+
+            checkRemoteConfigVersion(remoteCfgVer)
+
+            if revisionNumber == LOCAL_REVISION then
+                return useLocal("Core & UI up to date.")
+            end
+            if revisionNumber < LOCAL_REVISION then
+                return useLocal("Release host is on r" .. revision .. ".")
+            end
+
+            local requiredSchema = parsePositiveInteger(required)
+            if not requiredSchema then
+                return useLocal("Skipped r" .. revision .. ". Its manifest has no valid config schema.")
+            end
+            if requiredSchema ~= schema then
+                return useLocal("Skipped r" .. revision .. ". It requires config schema v" .. required .. ", this vehicle uses v" .. schema .. ".")
+            end
+
+            print("[MeshLoader] New Core/UI release r" .. revision .. " available. Downloading (" .. fmt .. ")...")
+
+            local function activate(data, detail)
+                if bit.sha256(data) ~= digest then
+                    return useLocal("Release checksum mismatch.")
+                end
+                -- Server only needs mesh_loader_core.txt compiled; clients receive the full verified core+UI package.
+                compileBundle(data, true, function(compiled)
+                    selected, package = true, data
+                    start(compiled)
+                    print("[MeshLoader] Running downloaded Core/UI r" .. revision .. " (schema v" .. schema .. "). " .. detail)
+                end, useLocal)
+            end
+
+            local function fetchBundle()
+                fetch(revision .. "/core.bin", MAX_BYTES, function(data)
+                    activate(data, "Bundle loaded.")
+                end)
+            end
+            if fmt == "bundle" then return fetchBundle() end
+
+            local function fetchSources(hashes)
+                local records, total, downloaded = {}, 0, 0
+                local function fetchModule(i)
+                    local path = modules[i]
+                    if not path then
+                        return activate(table.concat(records), "Reused " .. (#modules - downloaded) .. " local file(s), downloaded " .. downloaded .. ".")
+                    end
+                    local function append(source)
+                        local record = tostring(#source) .. "\n" .. source
+                        total = total + #record
+                        if total > MAX_BYTES then return useLocal("Release exceeds size limit.") end
+                        records[i] = record
+                        timer.simple(0, function() fetchModule(i + 1) end)
+                    end
+                    local hash = hashes and hashes[i]
+                    local localSource = hash and getScript(path)
+                    if localSource then
+                        localSource = localSource:gsub("\r\n", "\n")
+                        if bit.sha256(localSource) == hash then
+                            return append(localSource)
+                        end
+                    end
+                    local url = hash and ("source/" .. hash .. ".txt") or (revision .. "/" .. path)
+                    local missing = (not hashes and i == 1) and fetchBundle or nil
+                    fetch(url, MAX_BYTES - total, function(source)
+                        if hash and bit.sha256(source) ~= hash then
+                            return useLocal("Checksum mismatch for " .. path .. ".")
+                        end
+                        downloaded = downloaded + 1
+                        append(source)
+                    end, missing)
+                end
+                fetchModule(1)
+            end
+
+            fetch(revision .. "/sources.txt", #modules * 160, function(index)
+                local tokens = index:gmatch("%S+")
+                local hashes = {}
+                for i, path in ipairs(modules) do
+                    local indexedPath, hash = tokens(), tokens()
+                    if indexedPath ~= path or not validDigest(hash) then
+                        return useLocal("Invalid source index.")
+                    end
+                    hashes[i] = hash
+                end
+                if tokens() then return useLocal("Unexpected files in source index.") end
+                fetchSources(hashes)
+            end, function()
+                fetchSources()
+            end)
+        end)
+    end)
+end
+
+return function(config, bundlePath)
+    if not bundlePath then return boot(config) end
+    local data = getScript(bundlePath)
+    if data then data = data:gsub("\r\n", "\n") end
+    local isBoothEnabled = not (type(config) == "table" and (config.EnableBooth == false or config.enableBooth == false))
+    local skipUI = not (CLIENT and (player() == owner()) and isBoothEnabled)
+    compileBundle(data, skipUI, function(compiled)
+        boot(config, compiled)
+    end, function(reason)
+        if SERVER then print("[MeshLoader] Stopped. Offline bundle could not load. " .. tostring(reason)) end
+    end)
+end
