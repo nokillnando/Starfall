@@ -5,6 +5,12 @@
 
 --[[
 
+V2.23
+    Added multi-material OBJ + MTL support (mtl, TextureBaseURL, Materials = { ... }, AddFlags/RemoveFlags, InheritBumpMap/InheritEnvMap/InheritTexture, MtlLoadBumpMaps, MtlUseDiffuseColor, MtlUseAlpha, MtlStripPaths, MtlTextureExt)
+    Added Clones = { ... } mesh cloning (shorthand parent strings, per-clone overrides, partial FixAngles merge, SwapInput remapping) for wheels, calipers, brake glows, etc.
+    Added DrawOrder = <number> for deterministic draw order on overlapping translucent meshes/materials (e.g. lights behind glass)
+    Compatible with Core V2.28 & UI V2.27 (ConfigSchema remains 1)
+
 V2.22
     Added Simcade-style auto-updater via mesh_loader_loader.txt (CORE_UPDATE + ConfigSchema / SCHEMA_VERSION)
     Auto-updates Core & UI on spawn when config schema matches, checks latest config template version, and safely falls back to local files when offline or disabled
@@ -190,6 +196,17 @@ Now that this has been said, go scroll down
     WheelBlurTexture----------------URL or VTF path, rim blur texture dynamically activated when wheel angular velocity / RPM exceeds threshold
     WheelBlurRPM--------------------Number (default 300), angular speed threshold for activating WheelBlurTexture
     Pearlescent---------------------Table: { base = Color(...), shift = Color(...), intensity = 1.5 }, multi-tone color shifting paint system
+    mtl-----------------------------URL to a Wavefront .mtl file, or true / "auto" to auto-load from the OBJ's mtllib / matching .mtl next to mdl. Splits the OBJ by usemtl into 1 hologram per unique material while inheriting all base settings!
+    TextureBaseURL------------------Base folder URL (e.g. GitHub raw/tree/blob folder) where textures referenced by the .mtl live. Defaults to the .mtl's folder if omitted.
+    MtlStripPaths-------------------Bool (default true): strips local paths like "C:\...\foo.png" -> "foo.png". Set false to keep relative subfolders (e.g. "textures/foo.png") under TextureBaseURL.
+    MtlTextureExt-------------------Optional string (e.g. ".vtf"): swaps texture file extensions from the .mtl (handy if .mtl points to .png but you host .vtf).
+    MtlLoadBumpMaps-----------------Bool (default true): loads map_Bump/bump from .mtl when present; slots without map_Bump inherit the base mesh's BumpMapLink (great for a shared blank normal). Set false to always inherit base BumpMapLink.
+    MtlLoadEnvMaps------------------Bool (default true): loads map_Ks from .mtl when present; set false to always inherit base EnvMapLink.
+    MtlUseDiffuseColor--------------Bool (default false, opt-in): applies .mtl Kd RGB diffuse tint to ColorAndAlpha.
+    MtlUseAlpha---------------------Bool (default false, opt-in): applies .mtl d/Tr opacity to ColorAndAlpha.a (and adds translucent flag 2097152 when d < 1 unless MtlAutoTranslucent = false).
+    Materials-----------------------Table of per-material overrides keyed by .mtl/usemtl name (or fallback texture filename). Each entry inherits all base mesh settings and can override any field, plus AddFlags, RemoveFlags, InheritBumpMap, InheritEnvMap, InheritTexture, Skip = true, ColorCommand, TextureSwaps, etc.
+    Clones--------------------------List of clones that inherit this mesh's settings with per-clone overrides (great for 4 wheels/calipers/brake glows!). Accepts either shorthand Parent strings (e.g. Clones = { "Wheel_Front_Right", "Wheel_Rear_Left", "Wheel_Rear_Right" }) or override tables (e.g. { Parent = "Wheel_Front_Right", offsetAngle = Angle(0,0,180), FixAngles = { invert = true }, SwapInput = "TemperatureFR" }). Supports partial FixAngles merge, SwapInput remapping, AddFlags/RemoveFlags, and Materials merge.
+    DrawOrder-----------------------Optional number (e.g. 1, 2, 3) for overlapping translucent meshes/materials (like lights behind glass). Lower numbers draw first (behind), higher numbers draw on top, locked from every camera angle via PostDrawTranslucentRenderables. Leave unset for normal engine rendering.
     
     
     In-Game Live Vehicle Editor & Configurator (!booth / /booth):
@@ -497,6 +514,46 @@ Now that this has been said, go scroll down
         and glowing brake rotors.
     =============================================================================
 
+    =============================================================================
+    TRANSLUCENT DRAW ORDER (DrawOrder):
+    =============================================================================
+    In Source Engine, overlapping translucent meshes (alpha < 255 or $additive)
+    that share the same origin (like headlight bulbs behind headlight glass in an
+    MTL mesh) can flip draw order depending on camera angle.
+
+    Set `DrawOrder = <number>` on ONLY the overlapping translucent meshes/materials
+    that need a guaranteed layering order (lower draws first/behind, higher draws
+    on top):
+      • DrawOrder = 1  -> Inner lit bulb / glow layer (draws first, behind glass)
+      • DrawOrder = 2  -> Outer glass lens / cover (draws second, on top of bulb)
+      • DrawOrder = 3  -> Any outer translucent overlay/decal on top of glass
+
+    Notes:
+      • Leave DrawOrder unset (or nil / false) on all opaque and non-overlapping
+        meshes so they render with normal Source engine handling (zero extra cost).
+      • DrawOrder meshes still respect opaque world/car depth (Z-test stays on),
+        but draw during PostDrawTranslucentRenderables (after normal world
+        translucents like smoke/particles).
+      • Hidden meshes, inactive Part variants, and alpha = 0 lights are skipped
+        automatically.
+
+    Example inside Materials = { ... } (or directly on a mesh entry):
+        ["GT4_Headlights_On"] = {
+            DrawOrder = 1, -- Always draws behind the headlight glass
+            RemoveFlags = { 256 },
+            AddFlags = { 128 }, -- $additive for smooth glow
+            ColorAndAlpha = Color(255, 255, 255, 0),
+            TextureSwaps = {
+                ["Headlights"] = { highlight = true, color = Color(255, 255, 255, 254) },
+            },
+        },
+        ["GT4_Lights_Glass"] = {
+            DrawOrder = 2, -- Always draws on top of the headlight from every angle
+            RemoveFlags = { 256 },
+            ColorAndAlpha = Color(255, 255, 255, 254),
+        },
+    =============================================================================
+
     
         To use any of the following, EnvMapMask, BumpMap, you MUST enable the use of UseEnvMapSpecularReflections
     ALL of these must be used in some way or other, follow the example and read the notes.
@@ -541,7 +598,7 @@ Now that this has been said, go scroll down
     ]]--
 --############################################################################################################################################
 --Actual things to change
-local ConfigVersion = "2.22"
+local ConfigVersion = "2.23"
 local ConfigSchema = 1 -- Advance only after applying required settings for a breaking config schema change
 local CORE_UPDATE = {
     enabled = true,
@@ -570,7 +627,8 @@ local UpdateRate = 33           -- Network update frequency (Hz)
 local DownloadImages = true     -- Set to true to bypass texture limits by downloading png/jpg to temp (can also be set per-submesh using DownloadImage = false/true)
 local EnableBooth = true        -- Set to false to disable the booth configurator on this chip (e.g. for auxiliary or wheel chips)
 local CoLoad = true             -- Set to true to load multiple Mesh Loader chips sequentially (1 at a time per owner) to prevent client CPU crashes
-local MergeObjGroups = true     -- Set to true to merge multiple o/g/usemtl groups inside each .obj entry into a single hologram (saves holograms; auto-skips meshes > 9,000 tris; can also be overridden per-mesh with MergeObjGroups = false)
+local MergeObjGroups = true     -- Set to true to merge multiple o/g/usemtl groups inside each .obj entry into a single hologram (saves holograms; auto-skips meshes > 20,000 tris; can also be overridden per-mesh with MergeObjGroups = false)
+local ShareMaterials = true     -- Set to true to reuse identical static materials across multiple vehicles/chips (0 extra material.create slots used; auto-recreates if the source vehicle is deleted; swaps/wheel-blur/ColorCommand stay private)
 local CubeMapTexture = "models/shiny"   -- Cubemap to use: "models/shiny" (or "auto") for map cubemaps, "default" to force DefaultCubeMap, a .vmt material, a cubemap .vtf path (e.g. "editor/cubemap"), or a .vtf URL
 local DefaultCubeMap = "engine/defaultcubemap" -- Fallback cubemap when the map has no cubemaps (engine/defaultcubemap) or when CubeMapTexture = "default". Accepts a .vtf path, .vmt material, or .vtf URL
 
@@ -600,6 +658,55 @@ local meshes = {
             --WheelBlurTexture = "url_here", -- High speed wheel rim blur texture
             --WheelBlurRPM = 300,            -- RPM threshold for blur
             --Pearlescent = { base = Color(60, 0, 90), shift = Color(0, 255, 120), intensity = 1.5 },
+            --DrawOrder = 1,                 -- Optional translucent layering order (lower = behind, higher = on top; leave unset for normal meshes)
+           --[[
+            -- Multi-Material OBJ + MTL Example (Blender multi-material single mesh):
+            mtl = "https://github.com/user/repo/blob/main/car/body.mtl", -- or mtl = true / "auto"
+            TextureBaseURL = "https://github.com/user/repo/tree/main/car/textures", -- optional; defaults to .mtl folder
+            -- MtlStripPaths = true,        -- default true (basename only); false keeps relative subfolders
+            -- MtlTextureExt = ".vtf",      -- optional extension swap
+            -- MtlLoadBumpMaps = true,      -- default true (materials without map_Bump inherit base BumpMapLink!)
+            -- MtlLoadEnvMaps = true,       -- default true
+            -- MtlUseDiffuseColor = false,  -- opt-in: apply .mtl Kd color
+            -- MtlUseAlpha = false,         -- opt-in: apply .mtl d/Tr opacity (+ translucent flag if d < 1)
+            Materials = {
+                ["Headlights_On"] = {
+                    DrawOrder = 1,          -- draws first (behind glass) from every camera angle
+                    RemoveFlags = { 256 },  -- removes $alphatest from inherited base Flags
+                    AddFlags = { 128 },     -- appends $additive to inherited base Flags (use Flags = {...} to replace)
+                    ColorAndAlpha = Color(255, 255, 255, 0),
+                    TextureSwaps = {
+                        ["Headlights"] = { highlight = true, color = Color(255, 255, 255, 254) },
+                    },
+                },
+                ["Window_Glass"] = {
+                    DrawOrder = 2,          -- draws on top of DrawOrder = 1
+                    RemoveFlags = { 256 },
+                    ColorAndAlpha = Color(25, 30, 35, 140),
+                    EnvMapShinyness = Vector(0.6, 0.6, 0.6),
+                    PhongBoost = 3.0,
+                },
+                ["Car_Paint"] = {
+                    ColorCommand = "Body", -- only this material responds to !Body
+                },
+                ["Bad_Normal_Slot"] = {
+                    InheritBumpMap = true, -- ignores .mtl map_Bump and inherits base BumpMapLink (e.g. blank normal)
+                },
+                ["Unused_Slot"] = {
+                    Skip = true, -- skip spawning this material slot
+                },
+            },
+            --]]
+           --[[
+            -- Clones Example (define a wheel/caliper/brake glow ONCE and clone to other corners!):
+            -- Shorthand for rims/tyres (Parent-only):
+            Clones = { "Wheel_Front_Right", "Wheel_Rear_Left", "Wheel_Rear_Right" },
+            -- Or with per-clone overrides (e.g. mirrored caliper or brake glow SwapInput):
+            -- Clones = {
+            --     { Parent = "Wheel_Front_Right", offsetAngle = Angle(0, 0, 180), FixAngles = { invert = true } },
+            --     { Parent = "Wheel_Front_Right", SwapInput = "TemperatureFR" },
+            -- },
+            --]]
            --[[
             TextureSwaps = {
                 ["Brake"] = { --Input name
@@ -757,6 +864,7 @@ local configTbl = {
     EnableBooth = EnableBooth,
     CoLoad = CoLoad,
     MergeObjGroups = MergeObjGroups,
+    ShareMaterials = ShareMaterials,
     CubeMapTexture = CubeMapTexture,
     DefaultCubeMap = DefaultCubeMap,
     meshName = meshName,

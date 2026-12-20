@@ -3,11 +3,20 @@
 --@shared
 --@include mesh_loaders_new/mesh_loader_ui.txt
 
-local Version = "2.27"
+local Version = "2.28"
 
 --[[
 
     Changelog:
+V2.28
+    Multi-Material OBJ + MTL Loading & Per-Material Inheritance:
+    - Added native Wavefront .mtl support (mtl = "url" or mtl = true / "auto") and TextureBaseURL resolution (including GitHub /tree/ & /blob/ links, basename stripping or relative subfolders via MtlStripPaths, and optional MtlTextureExt extension rewriting)
+    - Added yield-aware OBJ usemtl grouping so a single Blender-exported multi-material .obj spawns 1 hologram per unique material (auto-chunking groups > 9,000 tris) while inheriting all base mesh settings
+    - Added per-material manual override table (Materials = { ["MatName"] = { ... } }) inside any mesh entry with AddFlags/RemoveFlags, InheritBumpMap/InheritEnvMap/InheritTexture, Skip, ColorCommand, TextureSwaps, Pearlescent, and opt-in MtlUseDiffuseColor / MtlUseAlpha / MtlAutoTranslucent / MtlLoadBumpMaps / MtlLoadEnvMaps controls
+    - Expanded MTL material slots cleanly into !booth Tab 3 (with material slot labels & ready-to-paste override chunk export), Presets, multiplayer submesh sync, and server-side wire/chat registration
+    - Added Clones = { ... } mesh cloning (supports shorthand parent strings, per-clone transforms/overrides, partial FixAngles merge, SwapInput remapping, AddFlags/RemoveFlags, and MTL Materials merge)
+    - Added client stutter watchdog & hologram recovery sweep (re-binds meshes/materials/parents/render bounds or recreates invalidated holos after >= 0.45s freezes/PVS drops) and tightened texQueue CPU headroom (1 task/tick) + zero-regex URL helpers
+
 V2.27
     Multi-Chip Co-Loading, OBJ Group Merging, Material Isolation & Load Reliability:
     - Added MergeObjGroups = true (default true, global & per-mesh override) to merge multiple o/g/usemtl groups inside each .obj entry into a single mesh/hologram when under Source's single-mesh triangle cap (9,000 tris), dramatically reducing hologram counts with automatic fallback to unmerged parsing
@@ -135,6 +144,184 @@ V1.83:
     
  ######################################################################################   
 ]]--
+
+-- Shared helper: expands Clones = { ... } entries in-place identically on both Server and Client
+local function expandClonedMeshes(meshes)
+    if type(meshes) ~= "table" then return end
+    local hasAnyClones = false
+    for _, v in ipairs(meshes) do
+        if type(v) == "table" and type(v.Clones) == "table" and #v.Clones > 0 then
+            hasAnyClones = true
+            break
+        end
+    end
+    if not hasAnyClones then return end
+
+    local function cloneVal(val)
+        local t = type(val)
+        if t == "Color" then
+            return Color(val.r or 255, val.g or 255, val.b or 255, val.a or 255)
+        elseif t == "Vector" then
+            return Vector(val[1] or 0, val[2] or 0, val[3] or 0)
+        elseif t == "Angle" then
+            return Angle(val[1] or 0, val[2] or 0, val[3] or 0)
+        elseif t == "table" then
+            local copy = {}
+            for k, sub in pairs(val) do
+                copy[k] = cloneVal(sub)
+            end
+            return copy
+        end
+        return val
+    end
+
+    local function addFlagUnique(flagsTbl, fVal)
+        local n = tonumber(fVal)
+        if not n then return end
+        for _, ex in ipairs(flagsTbl) do
+            if ex == n then return end
+        end
+        table.insert(flagsTbl, n)
+    end
+
+    local function removeFlag(flagsTbl, fVal)
+        local n = tonumber(fVal)
+        if not n then return end
+        for i = #flagsTbl, 1, -1 do
+            if flagsTbl[i] == n then
+                table.remove(flagsTbl, i)
+            end
+        end
+    end
+
+    local expanded = {}
+    for _, baseV in ipairs(meshes) do
+        local clonesList = type(baseV) == "table" and baseV.Clones or nil
+        if type(clonesList) == "table" and #clonesList > 0 then
+            baseV.Clones = nil
+            table.insert(expanded, baseV)
+
+            for _, rawClone in ipairs(clonesList) do
+                local ov = nil
+                if type(rawClone) == "string" and rawClone ~= "" then
+                    ov = { Parent = rawClone }
+                elseif type(rawClone) == "table" then
+                    ov = rawClone
+                end
+
+                if ov then
+                    local copy = {}
+                    for k, val in pairs(baseV) do
+                        if k ~= "Clones" then
+                            copy[k] = cloneVal(val)
+                        end
+                    end
+
+                    local special = {
+                        Flags = true, AddFlags = true, RemoveFlags = true,
+                        FixAngles = true, SwapInput = true, Materials = true,
+                        Pearlescent = true, part = true, variant = true, Clones = true,
+                    }
+
+                    for k, val in pairs(ov) do
+                        if not special[k] then
+                            if (k == "ColorCommand" or k == "Part" or k == "Parent" or k == "AngleFixTarget" or k == "DrawOrder") and (val == false or val == "") then
+                                copy[k] = nil
+                            elseif k == "TextureSwaps" and val == false then
+                                copy.TextureSwaps = nil
+                            else
+                                copy[k] = cloneVal(val)
+                            end
+                        end
+                    end
+
+                    if ov.part ~= nil then copy.Part = (ov.part ~= false and ov.part ~= "") and ov.part or nil end
+                    if ov.variant ~= nil then copy.Variant = tonumber(ov.variant) or 1 end
+                    if ov.Part ~= nil then copy.Part = (ov.Part ~= false and ov.Part ~= "") and ov.Part or nil end
+                    if ov.Variant ~= nil then copy.Variant = tonumber(ov.Variant) or 1 end
+
+                    -- Partial FixAngles merge (e.g. { invert = true } keeps base pitch/yaw/roll) or false to disable
+                    if ov.FixAngles == false then
+                        copy.FixAngles = nil
+                    elseif type(ov.FixAngles) == "table" then
+                        local merged = type(copy.FixAngles) == "table" and copy.FixAngles or {}
+                        for fk, fv in pairs(ov.FixAngles) do
+                            merged[fk] = fv
+                        end
+                        copy.FixAngles = merged
+                    end
+
+                    -- SwapInput shorthand: clones base TextureSwaps and re-points wire input name
+                    if type(ov.SwapInput) == "string" and ov.SwapInput ~= "" and type(copy.TextureSwaps) == "table" then
+                        local keys = {}
+                        for sk in pairs(copy.TextureSwaps) do keys[#keys + 1] = sk end
+                        if #keys == 1 then
+                            local onlyKey = keys[1]
+                            local def = copy.TextureSwaps[onlyKey]
+                            if type(def) == "table" then
+                                def.input = nil
+                            end
+                            copy.TextureSwaps = { [ov.SwapInput] = def }
+                        else
+                            for _, sk in ipairs(keys) do
+                                local def = copy.TextureSwaps[sk]
+                                if type(def) == "table" then
+                                    def.input = ov.SwapInput
+                                elseif type(def) == "string" then
+                                    copy.TextureSwaps[sk] = { texture = def, input = ov.SwapInput }
+                                end
+                            end
+                        end
+                    end
+
+                    -- Flags / AddFlags / RemoveFlags
+                    if type(ov.Flags) == "table" then
+                        copy.Flags = cloneVal(ov.Flags)
+                    end
+                    if type(ov.AddFlags) == "table" then
+                        copy.Flags = type(copy.Flags) == "table" and copy.Flags or {}
+                        for _, f in ipairs(ov.AddFlags) do addFlagUnique(copy.Flags, f) end
+                    end
+                    if type(ov.RemoveFlags) == "table" and type(copy.Flags) == "table" then
+                        for _, f in ipairs(ov.RemoveFlags) do removeFlag(copy.Flags, f) end
+                    end
+
+                    -- Merge per-material overrides if cloning a multi-material mesh
+                    if type(ov.Materials) == "table" then
+                        copy.Materials = type(copy.Materials) == "table" and copy.Materials or {}
+                        for mKey, mOv in pairs(ov.Materials) do
+                            if type(mOv) == "table" and type(copy.Materials[mKey]) == "table" then
+                                for mk, mv in pairs(mOv) do
+                                    copy.Materials[mKey][mk] = cloneVal(mv)
+                                end
+                            else
+                                copy.Materials[mKey] = cloneVal(mOv)
+                            end
+                        end
+                    end
+
+                    -- Pearlescent override support
+                    if type(ov.Pearlescent) == "table" then
+                        copy.Pearlescent = cloneVal(ov.Pearlescent)
+                        local baseCol = ov.Pearlescent.base or Color(255, 255, 255, 255)
+                        local shiftCol = ov.Pearlescent.shift or Color(0, 255, 120, 255)
+                        local intensity = ov.Pearlescent.intensity or 1.5
+                        copy.ColorAndAlpha = Color(baseCol.r or 255, baseCol.g or 255, baseCol.b or 255, baseCol.a or 255)
+                        copy.PhongTint = Vector((shiftCol.r or 0) / 255, (shiftCol.g or 255) / 255, (shiftCol.b or 120) / 255) * intensity
+                        copy.EnvMapShinyness = Vector((shiftCol.r or 0) / 255, (shiftCol.g or 255) / 255, (shiftCol.b or 120) / 255) * (intensity * 0.05)
+                    end
+
+                    table.insert(expanded, copy)
+                end
+            end
+        else
+            table.insert(expanded, baseV)
+        end
+    end
+
+    for i = #meshes, 1, -1 do meshes[i] = nil end
+    for i = 1, #expanded do meshes[i] = expanded[i] end
+end
 
 if CLIENT then
 
@@ -583,6 +770,7 @@ if CLIENT then
             
             data.submeshes[i] = {
                 mdl = v.mdl or nil,
+                mtlName = v._mtlName or nil,
                 texture = v.texture or nil,
                 part = v.Part or v.part or nil,
                 variant = v.Variant or v.variant or nil,
@@ -1012,6 +1200,9 @@ if CLIENT then
         canWriteTemp = nil,
         baseEntIdx = nil,
         createdMaterials = {},
+        shareableMaterials = {},
+        createSubmeshMatFn = nil,
+        forceCubemapsFn = nil,
         knownTempFiles = {},
         knownImageTextures = {},
         warnedMatLimit = false,
@@ -1128,6 +1319,121 @@ if CLIENT then
         end
     end
 
+    function clientState.loadPeerSharedMaterial(peerMatName)
+        if type(peerMatName) ~= "string" or peerMatName == "" then return nil end
+        local okS, m = pcall(material.load, "!" .. peerMatName)
+        if okS and m and (not m.isError or not m:isError()) then
+            return m
+        end
+        okS, m = pcall(material.load, peerMatName)
+        if okS and m and (not m.isError or not m:isError()) then
+            return m
+        end
+        return nil
+    end
+
+    function clientState.findPeerSharedMaterial(fingerprint)
+        if type(fingerprint) ~= "string" or not (hook and hook.runRemote) then return nil end
+        local myId = isValid(chip()) and chip():entIndex() or 0
+        local okR, replies = pcall(hook.runRemote, nil, "MeshLoader.FindSharedMaterial", fingerprint)
+        if okR and type(replies) == "table" then
+            for _, reply in ipairs(replies) do
+                local peerId, peerMatName, peerOrigTex = reply[1], reply[2], reply[3]
+                if peerId and peerId ~= myId and type(peerMatName) == "string" and peerMatName ~= "" then
+                    local loaded = clientState.loadPeerSharedMaterial(peerMatName)
+                    if loaded then
+                        return loaded, peerId, peerOrigTex
+                    end
+                end
+            end
+        end
+        return nil
+    end
+
+    function clientState.reclaimBorrowedMaterials(deadChipId)
+        if not isValid(chip()) or not activeConfig or not activeConfig.meshes then return end
+        local byFingerprint = {}
+        local affectedCount = 0
+        for _, v in ipairs(activeConfig.meshes) do
+            if v.isBorrowedMat and v.borrowedFromChip == deadChipId then
+                local fp = v.borrowedFingerprint or "__single_" .. tostring(v)
+                if not byFingerprint[fp] then
+                    byFingerprint[fp] = {}
+                end
+                table.insert(byFingerprint[fp], v)
+                affectedCount = affectedCount + 1
+            end
+        end
+        if affectedCount == 0 then return end
+
+        local changedAny = false
+        for fp, list in pairs(byFingerprint) do
+            local rep = list[1]
+            -- First check if another sibling car already recreated this material and can lend it to us
+            local peerMat, peerId, peerOrigTex = clientState.findPeerSharedMaterial(rep.borrowedFingerprint)
+            if peerMat then
+                for _, v in ipairs(list) do
+                    v.mat = peerMat
+                    v.SharedMaterial = peerMat
+                    v.isFallbackMat = true
+                    v.isBorrowedMat = true
+                    v.borrowedFromChip = peerId
+                    if peerOrigTex then v.OriginalTexture = peerOrigTex end
+                end
+                if rep.borrowedFingerprint and materialCache[rep.borrowedFingerprint] then
+                    materialCache[rep.borrowedFingerprint].mat = peerMat
+                    materialCache[rep.borrowedFingerprint].isBorrowed = true
+                    materialCache[rep.borrowedFingerprint].borrowedFromChip = peerId
+                end
+                for _, holo in ipairs(spawnedHolograms) do
+                    if isValid(holo) and holo.MeshConfig and holo.MeshConfig.borrowedFromChip == peerId and holo.MeshConfig.borrowedFingerprint == rep.borrowedFingerprint then
+                        pcall(function() holo:setMeshMaterial(peerMat) end)
+                    end
+                end
+                changedAny = true
+            elseif clientState.createSubmeshMatFn then
+                -- No live peer owns it anymore: promote this chip to owner using the material slot just freed by the removed car!
+                local newMat = clientState.createSubmeshMatFn(rep)
+                if newMat then
+                    local matName = newMat.getName and newMat:getName() or nil
+                    if rep.borrowedFingerprint and matName and matName ~= "" then
+                        clientState.shareableMaterials[rep.borrowedFingerprint] = {
+                            mat = newMat,
+                            matName = matName,
+                            originalTexture = rep.OriginalTexture
+                        }
+                    end
+                    for _, v in ipairs(list) do
+                        v.mat = newMat
+                        v.SharedMaterial = newMat
+                        v.isFallbackMat = false
+                        v.isBorrowedMat = false
+                        v.borrowedFromChip = nil
+                    end
+                    if rep.borrowedFingerprint then
+                        materialCache[rep.borrowedFingerprint] = {
+                            mat = newMat,
+                            originalTexture = rep.OriginalTexture,
+                            preloadedSwaps = rep.preloadedSwaps,
+                            isBorrowed = false,
+                            borrowedFromChip = nil
+                        }
+                    end
+                    for _, holo in ipairs(spawnedHolograms) do
+                        if isValid(holo) and holo.MeshConfig and holo.MeshConfig.mat == newMat then
+                            pcall(function() holo:setMeshMaterial(newMat) end)
+                        end
+                    end
+                    changedAny = true
+                end
+            end
+        end
+
+        if changedAny and clientState.forceCubemapsFn then
+            pcall(clientState.forceCubemapsFn, true)
+        end
+    end
+
     function clientState.ensureLoadRemoteHook()
         if clientState.remoteBound or not isValid(chip()) then return end
         clientState.remoteBound = true
@@ -1150,6 +1456,28 @@ if CLIENT then
                 local cachedTex = clientState.knownImageTextures[arg1]
                 if cachedTex then
                     return cachedTex
+                end
+            elseif action == "MeshLoader.FindSharedMaterial" and type(arg1) == "string" then
+                local entry = clientState.shareableMaterials[arg1]
+                if entry and entry.mat and entry.matName and entry.matName ~= "" then
+                    return chip():entIndex(), entry.matName, entry.originalTexture
+                end
+            elseif action == "MeshLoader.MatOwnerRemoved" and type(arg1) == "number" then
+                local deadId = arg1
+                local hasBorrowed = false
+                if activeConfig and activeConfig.meshes then
+                    for _, v in ipairs(activeConfig.meshes) do
+                        if v.isBorrowedMat and v.borrowedFromChip == deadId then
+                            hasBorrowed = true
+                            break
+                        end
+                    end
+                end
+                if hasBorrowed then
+                    local stagger = 0.15 + (chip():entIndex() % 10) * 0.06
+                    timer.simple(stagger, function()
+                        clientState.reclaimBorrowedMaterials(deadId)
+                    end)
                 end
             elseif action == "MeshLoader.HoloCount" then
                 local liveCount = 0
@@ -1273,15 +1601,38 @@ if CLIENT then
         return tostring(h)
     end
 
+    local function stripQuery(url)
+        if type(url) ~= "string" then return "" end
+        local q = string.find(url, "?", 1, true)
+        return q and url:sub(1, q - 1) or url
+    end
+
+    local function baseNameNoExt(url)
+        local clean = stripQuery(url)
+        local slash = 0
+        for i = #clean, 1, -1 do
+            local b = clean:byte(i)
+            if b == 47 or b == 92 then slash = i break end
+        end
+        local base = clean:sub(slash + 1)
+        for i = #base, 1, -1 do
+            if base:byte(i) == 46 then
+                if i > 1 then return base:sub(1, i - 1) end
+                break
+            end
+        end
+        return base ~= "" and base or "unnamed"
+    end
+
     local function vtfTempFileName(url)
-        local cleanUrl = url:match("^([^?]+)") or url
-        local name = cleanUrl:match("([^/]+)%.[vV][tT][fF]") or cleanUrl:match("([^/]+)%.[^.]+$") or "unnamed"
+        local cleanUrl = stripQuery(url)
+        local name = baseNameNoExt(cleanUrl)
         return (name .. "_" .. hashString(cleanUrl) .. ".vtf"):lower()
     end
 
     local function vtfTempPath(url)
-        local cleanUrl = url:match("^([^?]+)") or url
-        local name = cleanUrl:match("([^/]+)%.[vV][tT][fF]") or cleanUrl:match("([^/]+)%.[^.]+$") or "unnamed"
+        local cleanUrl = stripQuery(url)
+        local name = baseNameNoExt(cleanUrl)
         return "../data/sf_filedatatemp/" .. getClientSteamID64() .. "/" .. (name .. "_" .. hashString(cleanUrl) .. ".vtf"):lower()
     end
 
@@ -1294,16 +1645,19 @@ if CLIENT then
     local function isTextureDownloaded(url, v)
         if type(url) ~= "string" or url == "" then return true end
         if not canWriteTemp() then return true end
-        local cleanUrl = url:match("^([^?]+)") or url
+        local cleanUrl = stripQuery(url)
         if url:lower():find("%.vtf") then
             local fileName = vtfTempFileName(url)
             return safeExistsTemp(fileName)
         elseif url:sub(1, 4) == "http" then
             if not shouldDownloadMeshImage(v) then return false end
             local lower = cleanUrl:lower()
-            local ext = lower:match("%.(png)$") or lower:match("%.(jpg)$") or lower:match("%.(jpeg)$")
+            local ext = (lower:sub(-4) == ".png" and "png")
+                or (lower:sub(-4) == ".jpg" and "jpg")
+                or (lower:sub(-5) == ".jpeg" and "jpeg")
+                or nil
             if ext then
-                local name = cleanUrl:match("([^/]+)%.[^.]+$") or "unnamed"
+                local name = baseNameNoExt(cleanUrl)
                 local fileName = (name .. "_" .. hashString(cleanUrl) .. "." .. ext):lower()
                 return safeExistsTemp(fileName)
             end
@@ -1313,8 +1667,8 @@ if CLIENT then
     end
 
     local function imageTempPath(url, ext)
-        local cleanUrl = url:match("^([^?]+)") or url
-        local name = cleanUrl:match("([^/]+)%.[^.]+$") or "unnamed"
+        local cleanUrl = stripQuery(url)
+        local name = baseNameNoExt(cleanUrl)
         return "../data/sf_filedatatemp/" .. getClientSteamID64() .. "/" .. (name .. "_" .. hashString(cleanUrl) .. "." .. ext):lower()
     end
 
@@ -1325,7 +1679,7 @@ if CLIENT then
     local function enqueueTextureTask(fn, isHeavy)
         if not fn then return end
         texQueue.tail = texQueue.tail + 1
-        texQueue.queue[texQueue.tail] = { fn = fn, heavy = (isHeavy == true) }
+        texQueue.queue[texQueue.tail] = { fn = fn, heavy = (isHeavy == true), enqueuedAt = timer.curtime() }
         if not texQueue.active and isValid(chip()) then
             texQueue.active = true
             local hookName = "MeshLoader_TextureQueue_" .. chip():entIndex()
@@ -1346,13 +1700,17 @@ if CLIENT then
                     local task = texQueue.queue[texQueue.head]
                     if task and task.heavy then
                         -- Never run heavy PNG/JPG decodes concurrently with OBJ building, and enforce cooldown + low CPU avg
-                        if isBuilding or heavyCount >= 1 or now < texQueue.nextHeavyTime or not hasCpuBudget(0.10, 0.18, 0.78) then
+                        if isBuilding or heavyCount >= 1 or now < texQueue.nextHeavyTime or not hasCpuBudget(0.08, 0.14, 0.45) then
                             break
                         end
                         heavyCount = heavyCount + 1
                         texQueue.nextHeavyTime = now + 0.25
                     else
-                        if not hasCpuBudget(0.18, 0.28, 0.82) then break end
+                        -- Leave generous headroom for Source Engine texture upload/bind (safeSetTexture) on slower CPUs
+                        if heavyCount >= 1 or now < (texQueue.nextLightTime or 0) then break end
+                        local waited = task and task.enqueuedAt and (now - task.enqueuedAt) or 0
+                        local okBudget = (waited > 1.5) and hasCpuBudget(0.14, 0.30, 0.70) or hasCpuBudget(0.10, 0.18, 0.52)
+                        if not okBudget then break end
                     end
                     texQueue.queue[texQueue.head] = nil
                     texQueue.head = texQueue.head + 1
@@ -1361,7 +1719,18 @@ if CLIENT then
                         clientState.touchLoadHeartbeat()
                     end
                     ran = ran + 1
-                    if ran >= 3 then break end
+                    -- Max 1 texture decode/bind per tick so Source texture uploads never stack into a CPU quota spike
+                    if task and task.heavy then
+                        texQueue.nextLightTime = now + 0.05
+                        break
+                    elseif ran >= 1 then
+                        local c = chip()
+                        local qMax = isValid(c) and c:getQuotaMax() or 0
+                        if qMax > 0 and (c:getQuotaUsed() >= qMax * 0.12 or (quotaTotalUsed and quotaTotalUsed() >= qMax * 0.45)) then
+                            texQueue.nextLightTime = now + 0.04
+                        end
+                        break
+                    end
                 end
                 if texQueue.head > texQueue.tail then
                     texQueue.queue = {}
@@ -2114,10 +2483,12 @@ if CLIENT then
         return Vector(-200, -200, -200), Vector(200, 200, 200)
     end
 
-    updateHoloTransforms = function(holo)
+    updateHoloTransforms = function(holo, forceReparent)
         if not isValid(holo) then return end
         local v = holo.MeshConfig
         local targetParent = resolveParent(holo.MeshTargetParentName) or base
+        if not isValid(targetParent) then targetParent = chip() end
+        if not isValid(targetParent) then return end
         
         local activeSwap = holo.ActiveSwapData
         
@@ -2148,13 +2519,15 @@ if CLIENT then
         holo:setRenderBounds(rbMin, rbMax)
         
         if v and v.FixAngles then
-            if holo:getParent() ~= targetParent then
+            if forceReparent or holo:getParent() ~= targetParent then
+                if forceReparent then pcall(function() holo:setParent(nil) end) end
                 holo:setParent(targetParent)
             end
             holo:setPos(targetParent:localToWorld(finalPos))
             
             local fixTargetName = v.AngleFixTarget or "Base"
             local fixTarget = (fixTargetName ~= "Base" and resolveParent(fixTargetName)) or base
+            if not isValid(fixTarget) then fixTarget = chip() end
             
             local restingWorldAng = getRestingAngle(targetParent, fixTarget, v.FixAngles.pitch, v.FixAngles.yaw, v.FixAngles.roll, v.FixAngles.invert)
             
@@ -2171,7 +2544,8 @@ if CLIENT then
                 end
             end
         else
-            if holo:getParent() ~= targetParent then
+            if forceReparent or holo:getParent() ~= targetParent then
+                if forceReparent then pcall(function() holo:setParent(nil) end) end
                 holo:setParent(targetParent)
             end
             holo:setPos(targetParent:localToWorld(finalPos))
@@ -2347,14 +2721,33 @@ if CLIENT then
         local mat = v.mat
         if mat and not v.isFallbackMat then
             if mat.setTexture then
-                mat:setTexture("$basetexture", textureToSet or v.OriginalTexture or "models/debug/debugwhite")
+                if textureToSet then
+                    mat:setTexture("$basetexture", textureToSet)
+                    v._swapOverrodeTexture = true
+                elseif v._swapOverrodeTexture then
+                    mat:setTexture("$basetexture", v.OriginalTexture or "models/debug/debugwhite")
+                    v._swapOverrodeTexture = false
+                end
             end
             
             if mat.setInt then
-                -- Flags
+                -- Flags: ONLY touch $flags when a swap explicitly overrides flags (or restores after doing so).
+                -- Unconditionally calling mat:setInt("$flags", ...) after texture load wipes Source's internal
+                -- translucent/alpha bits on RGBA PNGs, turning transparent areas opaque!
                 local hasSwapFlags = activeSwapTable and (activeSwapTable.Flags ~= nil or activeSwapTable.EnableHalfLambert ~= nil or activeSwapTable.EnableBaseMapAlphaEnvMask ~= nil or activeSwapTable.EnableNormalmapAlphaEnvMapMask ~= nil)
-                local finalFlags = hasSwapFlags and computeFlags(activeSwapTable) or computeFlags(v)
-                mat:setInt("$flags", finalFlags)
+                if hasSwapFlags then
+                    if v._engineBaseFlags == nil and mat.getInt then
+                        local okF, curF = pcall(function() return mat:getInt("$flags") end)
+                        if okF and type(curF) == "number" then
+                            v._engineBaseFlags = curF
+                        end
+                    end
+                    mat:setInt("$flags", computeFlags(activeSwapTable))
+                    v._swapOverrodeFlags = true
+                elseif v._swapOverrodeFlags then
+                    mat:setInt("$flags", v._engineBaseFlags or computeFlags(v))
+                    v._swapOverrodeFlags = false
+                end
                 
                 -- BaseMapAlphaPhongMask ($basemapalphaphongmask)
                 local bmapPhong = activeSwapTable and (activeSwapTable.EnableBaseMapAlphaPhongMask ~= nil and activeSwapTable.EnableBaseMapAlphaPhongMask or activeSwapTable.BaseMapAlphaPhongMask)
@@ -2508,6 +2901,7 @@ if CLIENT then
     end
     
     local function triggerHoloSwapsForConfig(v)
+        if not v or not v.TextureSwaps or not next(v.TextureSwaps) then return end
         for _, holo in ipairs(spawnedHolograms) do
             if isValid(holo) and holo.MeshConfig == v and holo.ActiveSwaps and next(holo.ActiveSwaps) then
                 applyHoloSwaps(holo)
@@ -2611,18 +3005,278 @@ if CLIENT then
 
         local statsTag = " [" .. totalToSpawn .. "M / " .. texStr .. " / " .. matStr .. "]"
 
+        local spawnedHoloRecords = {}
+        local drawOrderHolos = {}
+        local drawOrderSeq = 0
+        local drawOrderHookBound = false
+        local recoveryActive = false
         local parentReconcileStarted = false
+        local stutterWatchStarted = false
+        local lastWatchTime = timer.realtime()
+        local lastRecoveryTime = 0
+
+        local function ensureDrawOrderHook()
+            if drawOrderHookBound or #drawOrderHolos == 0 or not isValid(chip()) then return end
+            drawOrderHookBound = true
+            local hookName = "MeshLoader_DrawOrder_" .. chip():entIndex()
+            hook.add("PostDrawTranslucentRenderables", hookName, function(depth, skybox)
+                if depth or skybox then return end
+                if not isValid(chip()) then
+                    hook.remove("PostDrawTranslucentRenderables", hookName)
+                    drawOrderHookBound = false
+                    return
+                end
+                local count = #drawOrderHolos
+                if count == 0 then return end
+                local hasColorMod = render and render.setColorModulation
+                local hasBlend = render and render.setBlend
+                local anyDrawn = false
+                for i = 1, count do
+                    local e = drawOrderHolos[i]
+                    local h = e and e.holo
+                    local v = e and e.cfg
+                    if isValid(h) and v and not v.hidden then
+                        local col = h:getColor()
+                        local a = col and col.a or 255
+                        if a > 0 then
+                            local pName = v.Part or v.part
+                            local isActiveVar = true
+                            if pName and type(pName) == "string" and pName ~= "" then
+                                local activeVar = activePartVariants[pName:lower()] or activePartVariants[pName] or 1
+                                local thisVar = tonumber(v.Variant or v.variant) or 1
+                                isActiveVar = (thisVar == activeVar)
+                            end
+                            if isActiveVar then
+                                anyDrawn = true
+                                if hasColorMod then
+                                    render.setColorModulation((col.r or 255) / 255, (col.g or 255) / 255, (col.b or 255) / 255)
+                                end
+                                if hasBlend then
+                                    render.setBlend(a / 255)
+                                end
+                                h:draw()
+                            end
+                        end
+                    end
+                end
+                if anyDrawn then
+                    if hasBlend then render.setBlend(1) end
+                    if hasColorMod then render.setColorModulation(1, 1, 1) end
+                end
+            end)
+        end
+
+        local function registerDrawOrderHolo(holo, v, oldHolo)
+            local orderNum = v and tonumber(v.DrawOrder)
+            if not orderNum or not isValid(holo) or not holo.setNoDraw or not holo.draw then return end
+            holo:setNoDraw(true)
+            if oldHolo then
+                for i = 1, #drawOrderHolos do
+                    if drawOrderHolos[i].holo == oldHolo then
+                        drawOrderHolos[i].holo = holo
+                        ensureDrawOrderHook()
+                        return
+                    end
+                end
+            end
+            drawOrderSeq = drawOrderSeq + 1
+            table.insert(drawOrderHolos, {
+                holo = holo,
+                cfg = v,
+                order = orderNum,
+                seq = drawOrderSeq,
+            })
+            table.sort(drawOrderHolos, function(a, b)
+                if a.order == b.order then return a.seq < b.seq end
+                return a.order < b.order
+            end)
+            ensureDrawOrderHook()
+        end
+
         local function needsBaseReconcile()
             return isValid(chip())
                 and clientState.baseEntIdx
                 and clientState.baseEntIdx > 0
                 and clientState.baseEntIdx ~= chip():entIndex()
-                and base == chip()
+                and (not isValid(base) or base == chip())
+        end
+
+        local function applyInitialHoloVisuals(holo, v, holomesh)
+            holo._holoMesh = holomesh
+            holo:setFilterMag(v.LowPolyTexture)
+            holo:setFilterMin(v.LowPolyTexture)
+            if holomesh then
+                pcall(function() holo:setMesh(holomesh) end)
+            end
+            if v.mat then
+                pcall(function() holo:setMeshMaterial(v.mat) end)
+            end
+            if v.SuppressEngineLighting == true then
+                holo:suppressEngineLighting(true)
+            else
+                holo:suppressEngineLighting(false)
+            end
+            holo:setColor(v.ColorAndAlpha or Color(255))
+            if tonumber(v.DrawOrder) and holo.setNoDraw and holo.draw then
+                holo:setNoDraw(true)
+            end
+        end
+
+        local function applyActiveSwapsToHolo(holo, v)
+            if not v or not v.TextureSwaps then return end
+            holo.ActiveSwaps = {}
+            local hasActiveSwap = false
+            for swapName, swapData in pairs(v.TextureSwaps) do
+                local inputKey = (type(swapData) == "table" and swapData.input) or swapName
+                local val = activeWireSwaps[inputKey] or 0
+                local isActive = false
+                if type(swapData) == "table" and swapData.condition ~= nil then
+                    isActive = (val == swapData.condition)
+                else
+                    isActive = (val > 0)
+                end
+                if isActive then
+                    holo.ActiveSwaps[swapName] = true
+                    hasActiveSwap = true
+                end
+            end
+            if hasActiveSwap then
+                applyHoloSwaps(holo)
+            end
+        end
+
+        local function startHoloRecoverySweep(forceRebind)
+            if recoveryActive or not isValid(chip()) or #spawnedHoloRecords == 0 then return end
+            recoveryActive = true
+            local recIdx = 1
+            local cId = chip():entIndex()
+            local recoverHook = "MeshLoader_HoloRecover_" .. cId
+
+            hook.add("think", recoverHook, function()
+                if not isValid(chip()) then
+                    hook.remove("think", recoverHook)
+                    recoveryActive = false
+                    return
+                end
+                if not hasCpuBudget(0.16, 0.28, 0.65) then return end
+
+                if needsBaseReconcile() then
+                    local resolvedBase = entity(clientState.baseEntIdx)
+                    if isValid(resolvedBase) then base = resolvedBase end
+                end
+                if not isValid(base) then base = chip() end
+
+                local processed = 0
+                while recIdx <= #spawnedHoloRecords and processed < 3 do
+                    local rec = spawnedHoloRecords[recIdx]
+                    recIdx = recIdx + 1
+                    if rec and rec.cfg then
+                        local v = rec.cfg
+                        local holo = rec.holo
+                        local expectedParent = resolveParent(rec.parentName) or base
+                        if not isValid(expectedParent) then expectedParent = chip() end
+
+                        if isValid(holo) then
+                            local detached = (not v.FixAngles) and isValid(expectedParent) and (holo:getParent() ~= expectedParent)
+                            if forceRebind or detached then
+                                if forceRebind then
+                                    applyInitialHoloVisuals(holo, v, rec.holomesh)
+                                end
+                                updateHoloTransforms(holo, forceRebind)
+                                if holo.ActiveSwaps and next(holo.ActiveSwaps) and applyHoloSwaps then
+                                    applyHoloSwaps(holo)
+                                elseif v.TextureSwaps then
+                                    applyActiveSwapsToHolo(holo, v)
+                                elseif not v.hidden then
+                                    holo:setColor(v.ColorAndAlpha or Color(255))
+                                end
+                                processed = processed + 1
+                            end
+                        elseif rec.holomesh and (not hologram.canSpawn or hologram.canSpawn()) then
+                            -- Client hologram was invalidated by engine stutter / fullupdate: recreate it automatically
+                            local anchor = isValid(expectedParent) and expectedParent or chip()
+                            local okNew, newHolo = pcall(hologram.create, anchor:getPos(), anchor:getAngles(), "models/Combine_Helicopter/helicopter_bomb01.mdl")
+                            if okNew and isValid(newHolo) then
+                                local oldHolo = rec.holo
+                                rec.holo = newHolo
+                                newHolo.MeshTargetParentName = rec.parentName
+                                newHolo.MeshConfig = v
+                                applyInitialHoloVisuals(newHolo, v, rec.holomesh)
+                                updateHoloTransforms(newHolo, true)
+
+                                local replaced = false
+                                for si = 1, #spawnedHolograms do
+                                    if spawnedHolograms[si] == oldHolo then
+                                        spawnedHolograms[si] = newHolo
+                                        replaced = true
+                                        break
+                                    end
+                                end
+                                if not replaced then table.insert(spawnedHolograms, newHolo) end
+
+                                if rec.parentName and not v.FixAngles then
+                                    table.insert(parentedHolograms, newHolo)
+                                end
+                                if v.FixAngles then
+                                    registerFixAnglesHolo(newHolo)
+                                end
+                                if tonumber(v.DrawOrder) then
+                                    registerDrawOrderHolo(newHolo, v, oldHolo)
+                                end
+                                if v.WheelBlurTexture then
+                                    for _, wb in ipairs(wheelBlurHolos) do
+                                        if wb.holo == oldHolo then wb.holo = newHolo end
+                                    end
+                                end
+                                applyActiveSwapsToHolo(newHolo, v)
+                                processed = processed + 1
+                            else
+                                -- Back off and retry this slot next tick if burst-limited
+                                recIdx = recIdx - 1
+                                break
+                            end
+                        end
+                    end
+                end
+
+                if recIdx > #spawnedHoloRecords then
+                    refreshFixAnglesRefs()
+                    hook.remove("think", recoverHook)
+                    recoveryActive = false
+                end
+            end)
+        end
+
+        local function ensureStutterWatchdog()
+            if stutterWatchStarted or not isValid(chip()) then return end
+            stutterWatchStarted = true
+            lastWatchTime = timer.realtime()
+            local cId = chip():entIndex()
+            local watchHook = "MeshLoader_StutterWatch_" .. cId
+            hook.add("think", watchHook, function()
+                if not isValid(chip()) then
+                    hook.remove("think", watchHook)
+                    stutterWatchStarted = false
+                    return
+                end
+                local now = timer.realtime()
+                local dt = now - lastWatchTime
+                lastWatchTime = now
+                -- Detect client freeze/stutter/Alt-Tab (>= 0.45s frame gap) and gently rebind meshes/bounds/parents
+                if dt >= 0.45 and (now - lastRecoveryTime) >= 2.0 and #spawnedHoloRecords > 0 then
+                    lastRecoveryTime = now
+                    timer.simple(0.15, function()
+                        if isValid(chip()) then
+                            startHoloRecoverySweep(true)
+                        end
+                    end)
+                end
+            end)
         end
 
         local function ensureParentReconcileTimer()
             if parentReconcileStarted then return end
-            if #parentedHolograms == 0 and #fixAnglesHolos == 0 and not needsBaseReconcile() then return end
+            if #spawnedHoloRecords == 0 and #parentedHolograms == 0 and #fixAnglesHolos == 0 and not needsBaseReconcile() then return end
             parentReconcileStarted = true
             timer.create("meshLocalParentReconcile", 1.5, 0, function()
                 if not isValid(chip()) then
@@ -2632,17 +3286,13 @@ if CLIENT then
                 end
                 if not hasCpuBudget(0.30, 0.45, 0.80) then return end
 
-                -- Reconcile PVS-delayed base entity if base fell back to chip() earlier
+                -- Reconcile PVS-delayed base entity if base fell back to chip() or became invalid
                 if needsBaseReconcile() then
                     local resolvedBase = entity(clientState.baseEntIdx)
                     if isValid(resolvedBase) then
                         base = resolvedBase
-                        for _, holo in ipairs(spawnedHolograms) do
-                            if isValid(holo) then
-                                updateHoloTransforms(holo)
-                            end
-                        end
-                        refreshFixAnglesRefs()
+                        startHoloRecoverySweep(true)
+                        return
                     end
                 end
                 
@@ -2651,23 +3301,32 @@ if CLIENT then
                     refreshFixAnglesRefs()
                 end
                 
-                -- Reconcile only normal holograms that have a custom parent name
-                for i = #parentedHolograms, 1, -1 do
-                    local pHolo = parentedHolograms[i]
-                    if not isValid(pHolo) then
-                        table.remove(parentedHolograms, i)
-                    elseif pHolo.MeshTargetParentName then
-                        local expectedParent = resolveParent(pHolo.MeshTargetParentName)
-                        if expectedParent and isValid(expectedParent) then
-                            if pHolo:getParent() ~= expectedParent then
-                                updateHoloTransforms(pHolo)
+                -- Check ALL spawned holograms (including base-parented body holos) for detached parents or engine invalidation
+                local needsRecovery = false
+                for i = 1, #spawnedHoloRecords do
+                    local rec = spawnedHoloRecords[i]
+                    if rec and rec.cfg then
+                        if not isValid(rec.holo) then
+                            needsRecovery = true
+                            break
+                        elseif not rec.cfg.FixAngles then
+                            local expectedParent = resolveParent(rec.parentName) or base
+                            if isValid(expectedParent) and rec.holo:getParent() ~= expectedParent then
+                                needsRecovery = true
+                                break
                             end
                         end
                     end
                 end
-                if #parentedHolograms == 0 and #fixAnglesHolos == 0 and not needsBaseReconcile() then
-                    timer.remove("meshLocalParentReconcile")
-                    parentReconcileStarted = false
+                if needsRecovery then
+                    startHoloRecoverySweep(false)
+                end
+
+                -- Prune invalid entries from legacy parentedHolograms list
+                for i = #parentedHolograms, 1, -1 do
+                    if not isValid(parentedHolograms[i]) then
+                        table.remove(parentedHolograms, i)
+                    end
                 end
             end)
         end
@@ -2679,6 +3338,7 @@ if CLIENT then
             net.start("requestBase")
             net.send()
             ensureParentReconcileTimer()
+            ensureStutterWatchdog()
             clientState.releaseLoadSlot(false)
         end
 
@@ -2708,6 +3368,9 @@ if CLIENT then
             -- Track current mesh name for display
             local spawnMeshName = v.mdl:match("[^/]+$") or ("Mesh " .. item.meshIndex)
             spawnMeshName = spawnMeshName:gsub("%%20", " "):gsub("%.obj$", "")
+            if v._mtlName then
+                spawnMeshName = spawnMeshName .. " [" .. v._mtlName .. "]"
+            end
             progressData.currentMeshName = spawnMeshName
 
             if showMeshSpawnProgress and debugPrints then
@@ -2807,12 +3470,21 @@ if CLIENT then
             holo.MeshTargetParentName = assignedParentName
             holo.MeshConfig = v
             table.insert(spawnedHolograms, holo)
+            table.insert(spawnedHoloRecords, {
+                holo = holo,
+                cfg = v,
+                holomesh = holomesh,
+                parentName = assignedParentName
+            })
             if assignedParentName and not v.FixAngles then
                 table.insert(parentedHolograms, holo)
                 ensureParentReconcileTimer()
             end
             
-            -- Apply proper transforms and parenting via central function
+            -- Bind mesh, material, filtering, lighting & color BEFORE updateHoloTransforms so setRenderBounds persists after setMesh
+            applyInitialHoloVisuals(holo, v, holomesh)
+            
+            -- Apply proper transforms, render bounds, and parenting via central function
             updateHoloTransforms(holo)
             
             -- Register into optimized render-frequency list if needed
@@ -2820,17 +3492,10 @@ if CLIENT then
             if v.FixAngles then
                 ensureParentReconcileTimer()
             end
-            
-            holo:setFilterMag(v.LowPolyTexture)
-            holo:setFilterMin(v.LowPolyTexture)
-            holo:setMesh(holomesh)
-            holo:setMeshMaterial(v.mat)
-            holo:setColor(v.ColorAndAlpha or Color(255))
 
-            if not v.SuppressEngineLighting == true then
-                holo:suppressEngineLighting(false)
-            else
-                holo:suppressEngineLighting(v.SuppressEngineLighting)
+            -- Register custom translucent draw order if requested
+            if tonumber(v.DrawOrder) then
+                registerDrawOrderHolo(holo, v)
             end
 
             -- Track wheel blur holograms
@@ -2846,27 +3511,7 @@ if CLIENT then
             end
             
             -- Immediately apply any active swaps that were networked while we were downloading/building
-            if v.TextureSwaps then
-                holo.ActiveSwaps = {}
-                local hasActiveSwap = false
-                for swapName, swapData in pairs(v.TextureSwaps) do
-                    local inputKey = (type(swapData) == "table" and swapData.input) or swapName
-                    local val = activeWireSwaps[inputKey] or 0
-                    local isActive = false
-                    if type(swapData) == "table" and swapData.condition ~= nil then
-                        isActive = (val == swapData.condition)
-                    else
-                        isActive = (val > 0)
-                    end
-                    if isActive then
-                        holo.ActiveSwaps[swapName] = true
-                        hasActiveSwap = true
-                    end
-                end
-                if hasActiveSwap then
-                    applyHoloSwaps(holo)
-                end
-            end
+            applyActiveSwapsToHolo(holo, v)
 
             if #spawnQueue > 0 then
                 timer.simple(math.max(meshSpawnDelay, 0.02), spawnNextMesh)
@@ -2876,6 +3521,761 @@ if CLIENT then
             end
         end
         timer.simple(math.max(meshSpawnDelay, 0.05), spawnNextMesh)
+    end
+
+    local MtlHelper = {}
+
+    function MtlHelper.sanitizeURL(url)
+        if type(url) ~= "string" or url == "" then return url end
+
+        -- GitHub: convert browser links (/blob/, /raw/, /tree/) to raw content links
+        if url:find("github.com", 1, true) and not url:find("raw.githubusercontent.com", 1, true) then
+            url = string.replace(url, "github.com", "raw.githubusercontent.com")
+            url = string.replace(url, "/blob/", "/")
+            url = string.replace(url, "/raw/", "/")
+            url = string.replace(url, "/tree/", "/")
+        end
+
+        -- Dropbox: convert www/browser links to direct download links
+        if url:find("dropbox.com", 1, true) then
+            url = string.replace(url, "www.dropbox.com", "dl.dropboxusercontent.com")
+            url = string.replace(url, "?dl=0", "")
+            url = string.replace(url, "&dl=0", "")
+        end
+
+        -- Google Drive: convert sharing links to direct download
+        if url:find("drive.google.com/file/d/", 1, true) then
+            local fileId = url:match("drive.google.com/file/d/([^/]+)")
+            if fileId then
+                url = "https://drive.google.com/uc?export=download&id=" .. fileId
+            end
+        end
+        if url:find("drive.google.com/open%?id=") then
+            local fileId = url:match("id=([^&]+)")
+            if fileId then
+                url = "https://drive.google.com/uc?export=download&id=" .. fileId
+            end
+        end
+
+        return url
+    end
+
+    function MtlHelper.trim(s)
+        if type(s) ~= "string" then return "" end
+        local a, b = 1, #s
+        while a <= b and s:byte(a) <= 32 do a = a + 1 end
+        while b >= a and s:byte(b) <= 32 do b = b - 1 end
+        if a > b then return "" end
+        return s:sub(a, b)
+    end
+
+    function MtlHelper.stripTrailingSlashes(s)
+        if type(s) ~= "string" then return "" end
+        local b = #s
+        while b >= 1 and s:byte(b) == 47 do b = b - 1 end
+        return s:sub(1, b)
+    end
+
+    function MtlHelper.getBasename(p)
+        if type(p) ~= "string" or p == "" then return "" end
+        for i = #p, 1, -1 do
+            local b = p:byte(i)
+            if b == 47 or b == 92 then -- '/' or '\'
+                return p:sub(i + 1)
+            end
+        end
+        return p
+    end
+
+    function MtlHelper.hasExtension(s)
+        if type(s) ~= "string" or #s < 3 then return false end
+        for i = #s, 1, -1 do
+            local b = s:byte(i)
+            if b == 46 then -- '.'
+                return i > 1 and i < #s
+            elseif b == 47 or b == 92 then
+                return false
+            end
+        end
+        return false
+    end
+
+    function MtlHelper.replaceExtension(rel, ext)
+        if type(rel) ~= "string" then return "" end
+        for i = #rel, 1, -1 do
+            local b = rel:byte(i)
+            if b == 46 then -- '.'
+                if i < #rel then
+                    return rel:sub(1, i - 1) .. ext
+                end
+                break
+            elseif b == 47 or b == 92 then
+                break
+            end
+        end
+        return rel .. ext
+    end
+
+    function MtlHelper.getUrlDirectory(url)
+        if type(url) ~= "string" or url == "" then return "" end
+        local stop = #url
+        local qPos = string.find(url, "?", 1, true)
+        if qPos and (qPos - 1) < stop then stop = qPos - 1 end
+        local hPos = string.find(url, "#", 1, true)
+        if hPos and (hPos - 1) < stop then stop = hPos - 1 end
+        for i = stop, 1, -1 do
+            if url:byte(i) == 47 then -- '/'
+                return url:sub(1, i - 1)
+            end
+        end
+        return ""
+    end
+
+    function MtlHelper.encodeUrlPath(path)
+        if type(path) ~= "string" or path == "" then return "" end
+        local function isHexByte(b)
+            return b and ((b >= 48 and b <= 57) or (b >= 65 and b <= 70) or (b >= 97 and b <= 102))
+        end
+        local out = {}
+        local n = #path
+        for i = 1, n do
+            local b = path:byte(i)
+            if b == 32 then
+                out[#out + 1] = "%20"
+            elseif b == 35 then
+                out[#out + 1] = "%23"
+            elseif b == 63 then
+                out[#out + 1] = "%3F"
+            elseif b == 37 then
+                if isHexByte(path:byte(i + 1)) and isHexByte(path:byte(i + 2)) then
+                    out[#out + 1] = "%"
+                else
+                    out[#out + 1] = "%25"
+                end
+            else
+                out[#out + 1] = string.char(b)
+            end
+        end
+        return table.concat(out)
+    end
+
+    function MtlHelper.isMultiMaterial(v)
+        if type(v) ~= "table" then return false end
+        if v.mtl ~= nil and v.mtl ~= false and v.mtl ~= "" then return true end
+        if type(v.Materials) == "table" and next(v.Materials) ~= nil then return true end
+        return false
+    end
+
+    function MtlHelper.resolveTextureURL(rawPath, baseURL, stripPaths, textureExt)
+        if type(rawPath) ~= "string" then return nil end
+        local p = MtlHelper.trim(rawPath)
+        if p:sub(1, 1) == '"' and p:sub(-1) == '"' then
+            p = p:sub(2, -2)
+        end
+        if p == "" then return nil end
+
+        if p:sub(1, 7) == "http://" or p:sub(1, 8) == "https://" then
+            return MtlHelper.sanitizeURL(p)
+        end
+
+        p = string.replace(p, "\\", "/")
+        local b1, b2, b3 = p:byte(1), p:byte(2), p:byte(3)
+        local isDrive = b1 and ((b1 >= 65 and b1 <= 90) or (b1 >= 97 and b1 <= 122)) and b2 == 58 and b3 == 47
+        local isAbs = isDrive or (b1 == 47)
+        local rel
+        if stripPaths ~= false or isAbs then
+            rel = MtlHelper.getBasename(p)
+        else
+            rel = p
+            while rel:sub(1, 2) == "./" do rel = rel:sub(3) end
+            while rel:sub(1, 3) == "../" do rel = rel:sub(4) end
+            local s = 1
+            while s <= #rel and rel:byte(s) == 47 do s = s + 1 end
+            if s > 1 then rel = rel:sub(s) end
+        end
+        if rel == "" then return nil end
+
+        if type(textureExt) == "string" and textureExt ~= "" then
+            local ext = textureExt:sub(1, 1) == "." and textureExt or ("." .. textureExt)
+            rel = MtlHelper.replaceExtension(rel, ext)
+        end
+
+        if type(baseURL) == "string" and baseURL ~= "" then
+            local cleanBase = MtlHelper.stripTrailingSlashes(MtlHelper.sanitizeURL(baseURL))
+            return cleanBase .. "/" .. MtlHelper.encodeUrlPath(rel)
+        end
+        return rel
+    end
+
+    function MtlHelper.extractMtllibFromObj(rawData)
+        if type(rawData) ~= "string" or rawData == "" then return nil end
+        local dataLen = #rawData
+        local lineStart = 1
+        local linesChecked = 0
+        while lineStart <= dataLen and linesChecked < 1500 do
+            local nl = string.find(rawData, "\n", lineStart, true)
+            local lineEnd = nl and (nl - 1) or dataLen
+            if lineEnd >= lineStart and rawData:byte(lineEnd) == 13 then
+                lineEnd = lineEnd - 1
+            end
+            local p = lineStart
+            while p <= lineEnd and (rawData:byte(p) == 32 or rawData:byte(p) == 9) do
+                p = p + 1
+            end
+            if p <= lineEnd then
+                local b1 = rawData:byte(p)
+                if b1 == 102 and p < lineEnd and (rawData:byte(p + 1) == 32 or rawData:byte(p + 1) == 9) then
+                    break -- Stop once face definitions begin
+                elseif b1 == 109 and (p + 6) <= lineEnd and rawData:sub(p, p + 5) == "mtllib" then
+                    local b7 = rawData:byte(p + 6)
+                    if b7 == 32 or b7 == 9 then
+                        local val = MtlHelper.trim(rawData:sub(p + 7, lineEnd))
+                        if val:sub(1, 1) == '"' and val:sub(-1) == '"' then
+                            val = val:sub(2, -2)
+                        end
+                        if val ~= "" then
+                            return val
+                        end
+                    end
+                end
+            end
+            linesChecked = linesChecked + 1
+            if not nl then break end
+            lineStart = nl + 1
+        end
+        return nil
+    end
+
+    function MtlHelper.extractMapPath(rest)
+        if type(rest) ~= "string" then return nil end
+        local s = MtlHelper.trim(rest)
+        if s == "" then return nil end
+
+        local pos = 1
+        local len = #s
+        local function nextToken(startPos)
+            local p = startPos
+            while p <= len and s:byte(p) <= 32 do p = p + 1 end
+            if p > len then return nil, p, p end
+            local tokStart = p
+            while p <= len and s:byte(p) > 32 do p = p + 1 end
+            return s:sub(tokStart, p - 1), tokStart, p
+        end
+
+        -- Skip Wavefront MTL map options (-bm, -s, -o, -t, -mm, -clamp, -blendu, etc.)
+        while pos <= len do
+            local tok, tokStart, afterTok = nextToken(pos)
+            if not tok then break end
+            if tok:sub(1, 1) ~= "-" then
+                local path = MtlHelper.trim(s:sub(tokStart))
+                if path:sub(1, 1) == '"' and path:sub(-1) == '"' then
+                    path = path:sub(2, -2)
+                end
+                return path ~= "" and path or nil
+            end
+
+            local opt = tok:lower()
+            pos = afterTok
+            if opt == "-o" or opt == "-s" or opt == "-t" then
+                for _ = 1, 3 do
+                    local nTok, _, afterN = nextToken(pos)
+                    if nTok and tonumber(nTok) then
+                        pos = afterN
+                    else
+                        break
+                    end
+                end
+            elseif opt == "-mm" then
+                for _ = 1, 2 do
+                    local nTok, _, afterN = nextToken(pos)
+                    if nTok and tonumber(nTok) then
+                        pos = afterN
+                    else
+                        break
+                    end
+                end
+            elseif opt == "-bm" or opt == "-boost" or opt == "-texres" or opt == "-blendu" or opt == "-blendv"
+                or opt == "-cc" or opt == "-clamp" or opt == "-imfchan" or opt == "-type" then
+                local _, _, afterArg = nextToken(pos)
+                pos = afterArg
+            else
+                -- Unknown flag: stop stripping to avoid eating a filename starting with '-'
+                local path = MtlHelper.trim(s:sub(tokStart))
+                return path ~= "" and path or nil
+            end
+        end
+        return nil
+    end
+
+    function MtlHelper.parseMtl(mtlText)
+        local result = { byName = {}, byLower = {}, order = {} }
+        if type(mtlText) ~= "string" or mtlText == "" then return result end
+
+        local dataLen = #mtlText
+        local lineStart = 1
+        local linesChecked = 0
+        local current = nil
+
+        while lineStart <= dataLen do
+            local nl = string.find(mtlText, "\n", lineStart, true)
+            local lineEnd = nl and (nl - 1) or dataLen
+            if lineEnd >= lineStart and mtlText:byte(lineEnd) == 13 then
+                lineEnd = lineEnd - 1
+            end
+
+            local p = lineStart
+            while p <= lineEnd and (mtlText:byte(p) == 32 or mtlText:byte(p) == 9) do
+                p = p + 1
+            end
+
+            if p <= lineEnd and mtlText:byte(p) ~= 35 then -- skip '#' comments
+                local sp = p
+                while sp <= lineEnd and mtlText:byte(sp) > 32 do
+                    sp = sp + 1
+                end
+                local key = mtlText:sub(p, sp - 1):lower()
+                local val = (sp <= lineEnd) and MtlHelper.trim(mtlText:sub(sp + 1, lineEnd)) or ""
+
+                if key == "newmtl" and val ~= "" then
+                    current = result.byName[val]
+                    if not current then
+                        current = { name = val }
+                        result.byName[val] = current
+                        result.byLower[val:lower()] = current
+                        table.insert(result.order, val)
+                    end
+                elseif current and val ~= "" then
+                    if key == "map_kd" then
+                        current.map_Kd = MtlHelper.extractMapPath(val)
+                    elseif key == "map_bump" or key == "bump" then
+                        current.map_Bump = MtlHelper.extractMapPath(val)
+                    elseif key == "map_ks" then
+                        current.map_Ks = MtlHelper.extractMapPath(val)
+                    elseif key == "map_ns" then
+                        current.map_Ns = MtlHelper.extractMapPath(val)
+                    elseif key == "kd" then
+                        local nums = {}
+                        local i, n = 1, #val
+                        while i <= n and #nums < 3 do
+                            while i <= n and val:byte(i) <= 32 do i = i + 1 end
+                            if i > n then break end
+                            local s = i
+                            while i <= n and val:byte(i) > 32 do i = i + 1 end
+                            local num = tonumber(val:sub(s, i - 1))
+                            if num then nums[#nums + 1] = num end
+                        end
+                        if nums[1] and nums[2] and nums[3] then
+                            current.Kd = { math.clamp(nums[1], 0, 1), math.clamp(nums[2], 0, 1), math.clamp(nums[3], 0, 1) }
+                        end
+                    elseif key == "d" then
+                        local sp1 = string.find(val, " ", 1, true)
+                        local alpha = tonumber(sp1 and val:sub(1, sp1 - 1) or val)
+                        if alpha then
+                            current.d = math.clamp(alpha, 0, 1)
+                            current._hasExplicitD = true
+                        end
+                    elseif key == "tr" and not current._hasExplicitD then
+                        local sp1 = string.find(val, " ", 1, true)
+                        local tr = tonumber(sp1 and val:sub(1, sp1 - 1) or val)
+                        if tr then
+                            current.d = math.clamp(1 - tr, 0, 1)
+                        end
+                    end
+                end
+            end
+
+            linesChecked = linesChecked + 1
+            if linesChecked % 512 == 0 and not hasCpuBudget(0.12, 0.18, 0.78) then
+                coroutine.yield(false)
+            end
+            if not nl then break end
+            lineStart = nl + 1
+        end
+
+        return result
+    end
+
+    function MtlHelper.splitObjByMaterial(rawData, maxChunkTris)
+        local maxTris = tonumber(maxChunkTris) or 20000
+        local dataLen = #rawData
+        local minX, maxX = math.huge, -math.huge
+        local minY, maxY = math.huge, -math.huge
+        local minZ, maxZ = math.huge, -math.huge
+        local vFound = false
+
+        local vertexLines = {}
+        local matOrder = {}
+        local matNameToIdx = {}
+        local matFaceLines = {}
+        local hasNegativeIndex = false
+        local currentMatIdx = nil
+
+        local function getOrCreateMatIdx(matName)
+            local idx = matNameToIdx[matName]
+            if not idx then
+                idx = #matOrder + 1
+                matOrder[idx] = matName
+                matNameToIdx[matName] = idx
+                matFaceLines[idx] = {}
+            end
+            return idx
+        end
+
+        local function parseNextFloat(str, p, limit)
+            while p <= limit and str:byte(p) <= 32 do p = p + 1 end
+            if p > limit then return nil, p end
+            local s = p
+            while p <= limit and str:byte(p) > 32 do p = p + 1 end
+            return tonumber(str:sub(s, p - 1)), p
+        end
+
+        local lineStart = 1
+        local linesChecked = 0
+        while lineStart <= dataLen do
+            local nl = string.find(rawData, "\n", lineStart, true)
+            local lineEnd = nl and (nl - 1) or dataLen
+            if lineEnd >= lineStart and rawData:byte(lineEnd) == 13 then
+                lineEnd = lineEnd - 1
+            end
+
+            local p = lineStart
+            while p <= lineEnd and (rawData:byte(p) == 32 or rawData:byte(p) == 9) do
+                p = p + 1
+            end
+
+            if p <= lineEnd then
+                local b1 = rawData:byte(p)
+                if b1 == 118 and p < lineEnd then -- 'v', 'vt', 'vn', 'vp'
+                    local b2 = rawData:byte(p + 1)
+                    if b2 == 32 or b2 == 9 then
+                        vertexLines[#vertexLines + 1] = rawData:sub(p, lineEnd)
+                        local x, p1 = parseNextFloat(rawData, p + 2, lineEnd)
+                        local y, p2, z
+                        if x then
+                            y, p2 = parseNextFloat(rawData, p1, lineEnd)
+                            if y then z = parseNextFloat(rawData, p2, lineEnd) end
+                        end
+                        if x and y and z then
+                            if x < minX then minX = x end
+                            if x > maxX then maxX = x end
+                            if y < minY then minY = y end
+                            if y > maxY then maxY = y end
+                            if z < minZ then minZ = z end
+                            if z > maxZ then maxZ = z end
+                            vFound = true
+                        end
+                    elseif (b2 == 116 or b2 == 110 or b2 == 112) and (p + 2) <= lineEnd then
+                        local b3 = rawData:byte(p + 2)
+                        if b3 == 32 or b3 == 9 then
+                            vertexLines[#vertexLines + 1] = rawData:sub(p, lineEnd)
+                        end
+                    end
+                elseif b1 == 117 and (p + 5) <= lineEnd and rawData:sub(p, p + 5) == "usemtl" then
+                    if (p + 5) == lineEnd or rawData:byte(p + 6) == 32 or rawData:byte(p + 6) == 9 then
+                        local mName = (p + 6 <= lineEnd) and MtlHelper.trim(rawData:sub(p + 7, lineEnd)) or ""
+                        if mName == "" then mName = "default" end
+                        currentMatIdx = getOrCreateMatIdx(mName)
+                    end
+                elseif b1 == 102 and p < lineEnd then -- 'f'
+                    local b2 = rawData:byte(p + 1)
+                    if b2 == 32 or b2 == 9 then
+                        if not currentMatIdx then
+                            currentMatIdx = getOrCreateMatIdx("default")
+                        end
+                        local fLine = rawData:sub(p, lineEnd)
+                        if not hasNegativeIndex and string.find(fLine, "-", 1, true) then
+                            hasNegativeIndex = true
+                        end
+                        local faces = matFaceLines[currentMatIdx]
+                        faces[#faces + 1] = fLine
+                    end
+                end
+            end
+
+            linesChecked = linesChecked + 1
+            if linesChecked % 512 == 0 and not hasCpuBudget(0.12, 0.18, 0.78) then
+                coroutine.yield(false)
+            end
+            if not nl then break end
+            lineStart = nl + 1
+        end
+
+        local bounds = nil
+        if vFound then
+            bounds = {
+                min = Vector(minX, minY, minZ),
+                max = Vector(maxX, maxY, maxZ),
+                center = Vector((minX + maxX) * 0.5, (minY + maxY) * 0.5, (minZ + maxZ) * 0.5)
+            }
+        end
+
+        local function countFaceTris(fLine)
+            local tokens = 0
+            local fp = 3
+            local fLen = #fLine
+            local inTok = false
+            while fp <= fLen do
+                if fLine:byte(fp) > 32 then
+                    if not inTok then
+                        tokens = tokens + 1
+                        inTok = true
+                    end
+                else
+                    inTok = false
+                end
+                fp = fp + 1
+            end
+            return tokens >= 3 and (tokens - 2) or 0
+        end
+
+        local groupKeyToMatIdx = {}
+        local outLines = {}
+
+        if not hasNegativeIndex then
+            -- Fast path: emit global v/vt/vn pool, then group ALL faces of each material together (chunked at 9,000 tris)
+            if #vertexLines > 0 then
+                outLines[#outLines + 1] = table.concat(vertexLines, "\n")
+            end
+            for matIdx = 1, #matOrder do
+                local faces = matFaceLines[matIdx]
+                if faces and #faces > 0 then
+                    local chunkNum = 1
+                    local chunkTris = 0
+                    local gKey = "__ml_m" .. matIdx .. "_" .. chunkNum
+                    groupKeyToMatIdx[gKey] = matIdx
+                    outLines[#outLines + 1] = "g " .. gKey
+
+                    for fi = 1, #faces do
+                        local fLine = faces[fi]
+                        local fTris = countFaceTris(fLine)
+                        if chunkTris > 0 and (chunkTris + fTris) > maxTris then
+                            chunkNum = chunkNum + 1
+                            chunkTris = 0
+                            gKey = "__ml_m" .. matIdx .. "_" .. chunkNum
+                            groupKeyToMatIdx[gKey] = matIdx
+                            outLines[#outLines + 1] = "g " .. gKey
+                        end
+                        outLines[#outLines + 1] = fLine
+                        chunkTris = chunkTris + fTris
+                        if fi % 512 == 0 and not hasCpuBudget(0.12, 0.18, 0.78) then
+                            coroutine.yield(false)
+                        end
+                    end
+                end
+            end
+        else
+            -- Relative/negative face index fallback: preserve exact v/vt/vn interleaving, replace o/g/usemtl with material chunk groups
+            local runCounter = {}
+            local activeMat = nil
+            local activeChunkTris = 0
+            local ls = 1
+            local lc = 0
+            while ls <= dataLen do
+                local nl = string.find(rawData, "\n", ls, true)
+                local le = nl and (nl - 1) or dataLen
+                if le >= ls and rawData:byte(le) == 13 then le = le - 1 end
+                local p = ls
+                while p <= le and (rawData:byte(p) == 32 or rawData:byte(p) == 9) do p = p + 1 end
+                if p <= le then
+                    local b1 = rawData:byte(p)
+                    if b1 == 117 and (p + 5) <= le and rawData:sub(p, p + 5) == "usemtl"
+                        and ((p + 5) == le or rawData:byte(p + 6) == 32 or rawData:byte(p + 6) == 9) then
+                        local mName = (p + 6 <= le) and MtlHelper.trim(rawData:sub(p + 7, le)) or ""
+                        if mName == "" then mName = "default" end
+                        local mIdx = matNameToIdx[mName] or 1
+                        if activeMat ~= mIdx then
+                            activeMat = mIdx
+                            runCounter[mIdx] = (runCounter[mIdx] or 0) + 1
+                            activeChunkTris = 0
+                            local gKey = "__ml_m" .. mIdx .. "_" .. runCounter[mIdx]
+                            groupKeyToMatIdx[gKey] = mIdx
+                            outLines[#outLines + 1] = "g " .. gKey
+                        end
+                    elseif (b1 == 111 or b1 == 103) and (p == le or rawData:byte(p + 1) == 32 or rawData:byte(p + 1) == 9) then
+                        -- Strip o/g splits so faces stay grouped by usemtl
+                    elseif b1 == 102 and p < le and (rawData:byte(p + 1) == 32 or rawData:byte(p + 1) == 9) then
+                        local fLine = rawData:sub(p, le)
+                        if not activeMat then
+                            activeMat = matNameToIdx["default"] or 1
+                            runCounter[activeMat] = (runCounter[activeMat] or 0) + 1
+                            activeChunkTris = 0
+                            local gKey = "__ml_m" .. activeMat .. "_" .. runCounter[activeMat]
+                            groupKeyToMatIdx[gKey] = activeMat
+                            outLines[#outLines + 1] = "g " .. gKey
+                        end
+                        local fTris = countFaceTris(fLine)
+                        if activeChunkTris > 0 and (activeChunkTris + fTris) > maxTris then
+                            runCounter[activeMat] = (runCounter[activeMat] or 0) + 1
+                            activeChunkTris = 0
+                            local gKey = "__ml_m" .. activeMat .. "_" .. runCounter[activeMat]
+                            groupKeyToMatIdx[gKey] = activeMat
+                            outLines[#outLines + 1] = "g " .. gKey
+                        end
+                        outLines[#outLines + 1] = fLine
+                        activeChunkTris = activeChunkTris + fTris
+                    elseif b1 == 118 and p < le then
+                        outLines[#outLines + 1] = rawData:sub(p, le)
+                    end
+                end
+                lc = lc + 1
+                if lc % 512 == 0 and not hasCpuBudget(0.12, 0.18, 0.78) then
+                    coroutine.yield(false)
+                end
+                if not nl then break end
+                ls = nl + 1
+            end
+        end
+
+        return table.concat(outLines, "\n"), matOrder, groupKeyToMatIdx, bounds
+    end
+
+    function MtlHelper.findOverride(materialsTbl, matName, mtlEntry)
+        if type(materialsTbl) ~= "table" then return nil end
+        if matName and type(materialsTbl[matName]) == "table" then
+            return materialsTbl[matName]
+        end
+
+        local lowerMat = matName and matName:lower() or nil
+        if lowerMat then
+            for k, v in pairs(materialsTbl) do
+                if type(k) == "string" and type(v) == "table" and k:lower() == lowerMat then
+                    return v
+                end
+            end
+        end
+
+        -- Texture filename fallback ONLY when the key explicitly includes a file extension (e.g. "glass.png")
+        -- Prevents an extensionless material name like ["GT4_Body"] from accidentally matching other materials sharing GT4_Body.png!
+        if mtlEntry and type(mtlEntry.map_Kd) == "string" and mtlEntry.map_Kd ~= "" then
+            local texBase = MtlHelper.getBasename(mtlEntry.map_Kd)
+            if MtlHelper.hasExtension(texBase) then
+                if type(materialsTbl[texBase]) == "table" then
+                    return materialsTbl[texBase]
+                end
+                local texLower = texBase:lower()
+                for k, v in pairs(materialsTbl) do
+                    if type(k) == "string" and type(v) == "table" and MtlHelper.hasExtension(k) and k:lower() == texLower then
+                        return v
+                    end
+                end
+            end
+        end
+        return nil
+    end
+
+    function MtlHelper.cloneMeshEntry(baseV)
+        local sub = {}
+        for k, val in pairs(baseV) do
+            if k == "Materials" or k == "mtl" or k == "mtlData" or k == "meshData"
+                or k == "holoMeshes" or k == "finalMesh" or k == "mat" or k == "SharedMaterial"
+                or k == "isolatedMat" or k == "DefaultConfig" or k == "preloadedSwaps" then
+                -- Skip parent-only/runtime fields
+            elseif type(val) == "Color" then
+                sub[k] = Color(val.r or 255, val.g or 255, val.b or 255, val.a or 255)
+            elseif type(val) == "Vector" then
+                sub[k] = Vector(val[1] or 0, val[2] or 0, val[3] or 0)
+            elseif type(val) == "Angle" then
+                sub[k] = Angle(val[1] or 0, val[2] or 0, val[3] or 0)
+            elseif type(val) == "table" then
+                sub[k] = table.copy(val)
+            else
+                sub[k] = val
+            end
+        end
+        sub.Flags = type(sub.Flags) == "table" and sub.Flags or {}
+        return sub
+    end
+
+    function MtlHelper.addFlagUnique(flagsTbl, flagVal)
+        local fNum = tonumber(flagVal)
+        if not fNum then return end
+        for _, existing in ipairs(flagsTbl) do
+            if existing == fNum then return end
+        end
+        table.insert(flagsTbl, fNum)
+    end
+
+    function MtlHelper.removeFlag(flagsTbl, flagVal)
+        local fNum = tonumber(flagVal)
+        if not fNum then return end
+        for i = #flagsTbl, 1, -1 do
+            if flagsTbl[i] == fNum then
+                table.remove(flagsTbl, i)
+            end
+        end
+    end
+
+    function MtlHelper.applyOverride(subV, baseV, ov)
+        if type(ov) ~= "table" then return end
+
+        local specialKeys = {
+            Skip = true,
+            Flags = true,
+            AddFlags = true,
+            RemoveFlags = true,
+            InheritTexture = true,
+            InheritBumpMap = true,
+            InheritEnvMap = true,
+            InheritPhongExp = true,
+            Pearlescent = true,
+            part = true,
+            variant = true,
+        }
+
+        for k, val in pairs(ov) do
+            if not specialKeys[k] then
+                if (k == "ColorCommand" or k == "Part" or k == "DrawOrder") and (val == false or val == "") then
+                    subV[k] = nil
+                elseif k == "TextureSwaps" and val == false then
+                    subV.TextureSwaps = nil
+                elseif type(val) == "Color" then
+                    subV[k] = Color(val.r or 255, val.g or 255, val.b or 255, val.a or 255)
+                elseif type(val) == "Vector" then
+                    subV[k] = Vector(val[1] or 0, val[2] or 0, val[3] or 0)
+                elseif type(val) == "Angle" then
+                    subV[k] = Angle(val[1] or 0, val[2] or 0, val[3] or 0)
+                elseif type(val) == "table" then
+                    subV[k] = table.copy(val)
+                else
+                    subV[k] = val
+                end
+            end
+        end
+
+        if ov.part ~= nil then subV.Part = (ov.part ~= false and ov.part ~= "") and ov.part or nil end
+        if ov.variant ~= nil then subV.Variant = tonumber(ov.variant) or 1 end
+        if ov.Part ~= nil then subV.Part = (ov.Part ~= false and ov.Part ~= "") and ov.Part or nil end
+        if ov.Variant ~= nil then subV.Variant = tonumber(ov.Variant) or 1 end
+
+        if ov.InheritTexture == true then subV.texture = baseV.texture end
+        if ov.InheritBumpMap == true then subV.BumpMapLink = baseV.BumpMapLink end
+        if ov.InheritEnvMap == true then subV.EnvMapLink = baseV.EnvMapLink end
+        if ov.InheritPhongExp == true then subV.PhongExponentTexture = baseV.PhongExponentTexture end
+
+        if type(ov.Flags) == "table" then
+            subV.Flags = table.copy(ov.Flags)
+        end
+        if type(ov.AddFlags) == "table" then
+            subV.Flags = type(subV.Flags) == "table" and subV.Flags or {}
+            for _, f in ipairs(ov.AddFlags) do
+                MtlHelper.addFlagUnique(subV.Flags, f)
+            end
+        end
+        if type(ov.RemoveFlags) == "table" and type(subV.Flags) == "table" then
+            for _, f in ipairs(ov.RemoveFlags) do
+                MtlHelper.removeFlag(subV.Flags, f)
+            end
+        end
+
+        if type(ov.Pearlescent) == "table" then
+            subV.Pearlescent = table.copy(ov.Pearlescent)
+            local baseCol = ov.Pearlescent.base or Color(255, 255, 255, 255)
+            local shiftCol = ov.Pearlescent.shift or Color(0, 255, 120, 255)
+            local intensity = ov.Pearlescent.intensity or 1.5
+            subV.ColorAndAlpha = Color(baseCol.r or 255, baseCol.g or 255, baseCol.b or 255, baseCol.a or 255)
+            subV.PhongTint = Vector((shiftCol.r or 0) / 255, (shiftCol.g or 255) / 255, (shiftCol.b or 120) / 255) * intensity
+            subV.EnvMapShinyness = Vector((shiftCol.r or 0) / 255, (shiftCol.g or 255) / 255, (shiftCol.b or 120) / 255) * (intensity * 0.05)
+        end
     end
 
     local function buildMeshes(meshName, debugPrints, meshSpawnDelay, showMeshSpawnProgress, meshes, offsetPos, offsetAngle, globalScale, progressData, W, R, G)
@@ -2907,8 +4307,224 @@ if CLIENT then
             local builtCount = 0
             materialCache = {}
             local builtObjCache = {}
+            local parsedMtlCache = {}
             local textureCountCache = {}
             local uniqueMaterials = 0
+
+            -- Expand any multi-material OBJ + MTL entries into deterministic per-material sub-entries
+            -- so every material slot inherits base settings, supports manual overrides, and works natively in !booth & Presets
+            local hasAnyMultiMat = false
+            for _, v in ipairs(meshes) do
+                if MtlHelper.isMultiMaterial(v) and v.meshData and #v.meshData > 0 then
+                    hasAnyMultiMat = true
+                    break
+                end
+            end
+
+            if hasAnyMultiMat then
+                local expandedMeshes = {}
+                local didExpandAny = false
+
+                for idx, v in ipairs(meshes) do
+                    if MtlHelper.isMultiMaterial(v) and v.meshData and #v.meshData > 0 then
+                        local rawData = v.meshData
+                        local mtlCacheKey = (type(v.mtl) == "string" and v.mtl ~= "") and v.mtl or nil
+                        local parsedMtl = nil
+                        if type(v.mtlData) == "string" and #v.mtlData > 0 then
+                            if mtlCacheKey and parsedMtlCache[mtlCacheKey] then
+                                parsedMtl = parsedMtlCache[mtlCacheKey]
+                            else
+                                parsedMtl = MtlHelper.parseMtl(v.mtlData)
+                                if mtlCacheKey then parsedMtlCache[mtlCacheKey] = parsedMtl end
+                            end
+                        end
+
+                        local mtlObjKey = v.mdl and ("MTL:" .. v.mdl) or nil
+                        local cachedSplit = mtlObjKey and builtObjCache[mtlObjKey]
+                        local matOrder, matMeshes, objBounds
+
+                        if cachedSplit and cachedSplit.raw == rawData then
+                            matOrder = cachedSplit.matOrder
+                            matMeshes = cachedSplit.matMeshes
+                            objBounds = cachedSplit.bounds
+                            if debugPrints then print(W, "Reused multi-material geometry for mesh ", G, idx) end
+                        else
+                            local parseData, order, groupKeyToMatIdx, bounds = MtlHelper.splitObjByMaterial(rawData, 20000)
+                            objBounds = bounds
+                            matOrder = order
+                            matMeshes = {}
+
+                            coroutine.yield(false)
+                            local ok, meshTable = pcall(mesh.createFromObj, parseData, true)
+                            if not ok or type(meshTable) ~= "table" or not next(meshTable) then
+                                -- Automatic fallback to 9,500-tri chunks for older 32-bit/DX9 clients if 20k failed
+                                coroutine.yield(false)
+                                parseData, order, groupKeyToMatIdx, bounds = MtlHelper.splitObjByMaterial(rawData, 9500)
+                                matOrder = order
+                                coroutine.yield(false)
+                                ok, meshTable = pcall(mesh.createFromObj, parseData, true)
+                            end
+                            if (not ok or type(meshTable) ~= "table" or not next(meshTable)) then
+                                coroutine.yield(false)
+                                ok, meshTable = pcall(mesh.createFromObj, rawData, true)
+                                if ok and type(meshTable) == "table" then
+                                    matOrder = { matOrder[1] or "default" }
+                                    matMeshes[1] = {}
+                                    for _, hm in pairs(meshTable) do
+                                        table.insert(matMeshes[1], hm)
+                                    end
+                                end
+                            else
+                                for gName, hm in pairs(meshTable) do
+                                    local mIdx = groupKeyToMatIdx[gName]
+                                    if not mIdx and type(gName) == "string" then
+                                        local pos = string.find(gName, "__ml_m", 1, true)
+                                        if pos then
+                                            local ePos = pos + 6
+                                            while ePos <= #gName do
+                                                local b = gName:byte(ePos)
+                                                if (b >= 48 and b <= 57) or b == 95 then
+                                                    ePos = ePos + 1
+                                                else
+                                                    break
+                                                end
+                                            end
+                                            mIdx = groupKeyToMatIdx[gName:sub(pos, ePos - 1)]
+                                        end
+                                    end
+                                    mIdx = mIdx or 1
+                                    matMeshes[mIdx] = matMeshes[mIdx] or {}
+                                    table.insert(matMeshes[mIdx], hm)
+                                end
+                            end
+
+                            if mtlObjKey and next(matMeshes) then
+                                builtObjCache[mtlObjKey] = {
+                                    raw = rawData,
+                                    matOrder = matOrder,
+                                    matMeshes = matMeshes,
+                                    bounds = objBounds
+                                }
+                            end
+                        end
+
+                        local texBaseURL = ""
+                        if type(v.TextureBaseURL) == "string" and v.TextureBaseURL ~= "" then
+                            texBaseURL = MtlHelper.stripTrailingSlashes(MtlHelper.sanitizeURL(v.TextureBaseURL))
+                        elseif type(v._resolvedMtlUrl) == "string" and v._resolvedMtlUrl ~= "" then
+                            texBaseURL = MtlHelper.getUrlDirectory(v._resolvedMtlUrl)
+                        elseif type(v.mtl) == "string" and v.mtl:sub(1, 4) == "http" then
+                            texBaseURL = MtlHelper.getUrlDirectory(v.mtl)
+                        elseif type(v.mdl) == "string" and v.mdl:sub(1, 4) == "http" then
+                            texBaseURL = MtlHelper.getUrlDirectory(v.mdl)
+                        end
+
+                        local stripPaths = (v.MtlStripPaths ~= false)
+                        local texExt = v.MtlTextureExt
+                        local loadBump = (v.MtlLoadBumpMaps ~= false)
+                        local loadEnv = (v.MtlLoadEnvMaps ~= false)
+                        local loadPhongExp = (v.MtlLoadPhongExp ~= false)
+                        local useDiffuseCol = (v.MtlUseDiffuseColor == true)
+                        local useAlpha = (v.MtlUseAlpha == true)
+                        local autoTranslucent = (v.MtlAutoTranslucent ~= false)
+
+                        local addedSlots = 0
+                        for matIdx = 1, #(matOrder or {}) do
+                            local slotMeshes = matMeshes[matIdx]
+                            if slotMeshes and #slotMeshes > 0 then
+                                local matName = matOrder[matIdx]
+                                -- If OBJ had no usemtl lines and MTL defines a single material, bind that single material
+                                if matName == "default" and #matOrder == 1 and parsedMtl and #parsedMtl.order == 1 then
+                                    matName = parsedMtl.order[1]
+                                end
+
+                                local mtlEntry = nil
+                                if parsedMtl then
+                                    mtlEntry = parsedMtl.byName[matName] or parsedMtl.byLower[matName:lower()]
+                                end
+
+                                local ov = MtlHelper.findOverride(v.Materials, matName, mtlEntry)
+                                if not (ov and ov.Skip == true) then
+                                    local subV = MtlHelper.cloneMeshEntry(v)
+                                    subV._mtlName = matName
+                                    subV._fromMtl = true
+                                    subV._parentMdl = v.mdl
+                                    subV._prebuiltObj = true
+                                    subV.meshBounds = objBounds
+                                    subV.holoMeshes = slotMeshes
+                                    subV.finalMesh = slotMeshes[#slotMeshes]
+
+                                    -- Apply textures discovered from .mtl (inheriting base settings for anything absent)
+                                    if mtlEntry then
+                                        if mtlEntry.map_Kd then
+                                            local resolved = MtlHelper.resolveTextureURL(mtlEntry.map_Kd, texBaseURL, stripPaths, texExt)
+                                            if resolved then subV.texture = resolved end
+                                        end
+                                        if loadBump and mtlEntry.map_Bump then
+                                            local resolved = MtlHelper.resolveTextureURL(mtlEntry.map_Bump, texBaseURL, stripPaths, texExt)
+                                            if resolved then subV.BumpMapLink = resolved end
+                                        end
+                                        if loadEnv and mtlEntry.map_Ks then
+                                            local resolved = MtlHelper.resolveTextureURL(mtlEntry.map_Ks, texBaseURL, stripPaths, texExt)
+                                            if resolved then subV.EnvMapLink = resolved end
+                                        end
+                                        if loadPhongExp and mtlEntry.map_Ns then
+                                            local resolved = MtlHelper.resolveTextureURL(mtlEntry.map_Ns, texBaseURL, stripPaths, texExt)
+                                            if resolved then subV.PhongExponentTexture = resolved end
+                                        end
+                                        if useDiffuseCol and mtlEntry.Kd then
+                                            local baseA = (subV.ColorAndAlpha and subV.ColorAndAlpha.a) or 255
+                                            subV.ColorAndAlpha = Color(
+                                                math.clamp(math.floor(mtlEntry.Kd[1] * 255 + 0.5), 0, 255),
+                                                math.clamp(math.floor(mtlEntry.Kd[2] * 255 + 0.5), 0, 255),
+                                                math.clamp(math.floor(mtlEntry.Kd[3] * 255 + 0.5), 0, 255),
+                                                baseA
+                                            )
+                                        end
+                                        if useAlpha and mtlEntry.d ~= nil then
+                                            local c = subV.ColorAndAlpha or Color(255, 255, 255, 255)
+                                            subV.ColorAndAlpha = Color(c.r or 255, c.g or 255, c.b or 255, math.clamp(math.floor(mtlEntry.d * 255 + 0.5), 0, 255))
+                                            if mtlEntry.d < 0.999 and autoTranslucent then
+                                                MtlHelper.addFlagUnique(subV.Flags, 2097152)
+                                            end
+                                        end
+                                    end
+
+                                    -- Apply per-material manual overrides last
+                                    if ov then
+                                        MtlHelper.applyOverride(subV, v, ov)
+                                    end
+
+                                    table.insert(expandedMeshes, subV)
+                                    addedSlots = addedSlots + 1
+                                end
+                            end
+                        end
+
+                        if addedSlots > 0 then
+                            didExpandAny = true
+                            if debugPrints then
+                                print(W, "Expanded multi-material mesh ", G, idx, W, " into ", G, addedSlots, W, " material slots")
+                            end
+                        else
+                            table.insert(expandedMeshes, v)
+                        end
+                        coroutine.yield(false)
+                    else
+                        table.insert(expandedMeshes, v)
+                    end
+                end
+
+                if didExpandAny then
+                    -- Mutate meshes table in-place so activeConfig.meshes, Booth UI, and Presets share the exact same table
+                    for i = #meshes, 1, -1 do meshes[i] = nil end
+                    for i = 1, #expandedMeshes do meshes[i] = expandedMeshes[i] end
+                    progressData.totalMeshes = #meshes
+                    if clientState.rebuildMeshMetadata then
+                        clientState.rebuildMeshMetadata(meshes)
+                    end
+                end
+            end
 
             local function trackTexture(url)
                 if type(url) ~= "string" or url == "" or (url:sub(1,4) ~= "http" and not url:find("%.vtf")) then return end
@@ -3045,6 +4661,9 @@ if CLIENT then
                 -- Track current mesh name for display
                 local meshFileName = v.mdl:match("[^/]+$") or ("Mesh " .. k)
                 meshFileName = meshFileName:gsub("%%20", " "):gsub("%.obj$", "")
+                if v._mtlName then
+                    meshFileName = meshFileName .. " [" .. v._mtlName .. "]"
+                end
                 progressData.currentMeshName = meshFileName
 
                 -- Track current texture name for display
@@ -3060,12 +4679,24 @@ if CLIENT then
                     local fingerprint = materialFingerprint(v)
                     local cachedEntry = materialCache[fingerprint]
                     local isNewCustomMat = false
+                    local allowCrossShare = (activeConfig == nil or activeConfig.ShareMaterials ~= false)
+                        and (v.ShareMaterial ~= false)
+                        and (not v.TextureSwaps)
+                        and (not v.WheelBlurTexture)
+                        and (not v.ColorCommand)
+                    local borrowedMat, borrowedPeerId, borrowedOrigTex = nil, nil, nil
+                    if not (cachedEntry and cachedEntry.mat and not v.TextureSwaps) and allowCrossShare then
+                        borrowedMat, borrowedPeerId, borrowedOrigTex = clientState.findPeerSharedMaterial(fingerprint)
+                    end
                     
                     if cachedEntry and cachedEntry.mat and not v.TextureSwaps then
                         -- Reuse existing material (only if NO TextureSwaps are present)
                         v.mat = cachedEntry.mat
                         v.SharedMaterial = cachedEntry.mat
-                        v.isFallbackMat = false
+                        v.isFallbackMat = cachedEntry.isBorrowed == true
+                        v.isBorrowedMat = cachedEntry.isBorrowed == true
+                        v.borrowedFromChip = cachedEntry.borrowedFromChip
+                        v.borrowedFingerprint = cachedEntry.isBorrowed and fingerprint or nil
                         v.isIsolatedMaterial = false
                         v.isolatedMat = nil
                         v.OriginalTexture = cachedEntry.originalTexture
@@ -3083,6 +4714,36 @@ if CLIENT then
                                 markTextureLoaded(type(sc) == "table" and sc.texture or sc)
                             end
                         end
+                    elseif borrowedMat then
+                        -- Borrow identical static material from another live MeshLoader chip (0 material.create quota used!)
+                        v.mat = borrowedMat
+                        v.SharedMaterial = borrowedMat
+                        v.isFallbackMat = true
+                        v.isBorrowedMat = true
+                        v.borrowedFromChip = borrowedPeerId
+                        v.borrowedFingerprint = fingerprint
+                        v.isIsolatedMaterial = false
+                        v.isolatedMat = nil
+                        v.OriginalTexture = borrowedOrigTex or v.OriginalTexture
+                        materialCache[fingerprint] = {
+                            mat = borrowedMat,
+                            originalTexture = v.OriginalTexture,
+                            preloadedSwaps = nil,
+                            isBorrowed = true,
+                            borrowedFromChip = borrowedPeerId
+                        }
+                        if debugPrints then print(W, "Borrowed shared material for mesh ", G, k, W, " from chip #", G, borrowedPeerId) end
+
+                        markDownloadCompleted(v.texture)
+                        markDownloadCompleted(v.BumpMapLink)
+                        markDownloadCompleted(v.EnvMapLink)
+                        markDownloadCompleted(v.PhongExponentTexture)
+                        markDownloadCompleted(v.DetailLink)
+                        markTextureLoaded(v.texture)
+                        markTextureLoaded(v.BumpMapLink)
+                        markTextureLoaded(v.EnvMapLink)
+                        markTextureLoaded(v.PhongExponentTexture)
+                        markTextureLoaded(v.DetailLink)
                     else
                     local shaderName = v.Shader or "VertexLitGeneric"
                     local mat, isCreated = safeCreateMaterial(shaderName)
@@ -3331,6 +4992,9 @@ if CLIENT then
                                     if materialCache[fingerprint] then
                                         materialCache[fingerprint].originalTexture = path
                                     end
+                                    if clientState.shareableMaterials[fingerprint] then
+                                        clientState.shareableMaterials[fingerprint].originalTexture = path
+                                    end
                                     triggerHoloSwapsForConfig(v)
                                 else
                                     safeSetTexture(mat, "$basetexture", "hunter/myplastic")
@@ -3351,6 +5015,9 @@ if CLIENT then
                                                 if materialCache[fingerprint] then
                                                     materialCache[fingerprint].originalTexture = tex
                                                 end
+                                                if clientState.shareableMaterials[fingerprint] then
+                                                    clientState.shareableMaterials[fingerprint].originalTexture = tex
+                                                end
                                                 triggerHoloSwapsForConfig(v)
                                             else
                                                 applyUrlTexture(mat, "$basetexture", v.texture, function(urlTex)
@@ -3358,6 +5025,9 @@ if CLIENT then
                                                         v.OriginalTexture = urlTex
                                                         if materialCache[fingerprint] then
                                                             materialCache[fingerprint].originalTexture = urlTex
+                                                        end
+                                                        if clientState.shareableMaterials[fingerprint] then
+                                                            clientState.shareableMaterials[fingerprint].originalTexture = urlTex
                                                         end
                                                         triggerHoloSwapsForConfig(v)
                                                     end
@@ -3371,6 +5041,9 @@ if CLIENT then
                                                 if materialCache[fingerprint] then
                                                     materialCache[fingerprint].originalTexture = tex
                                                 end
+                                                if clientState.shareableMaterials[fingerprint] then
+                                                    clientState.shareableMaterials[fingerprint].originalTexture = tex
+                                                end
                                                 triggerHoloSwapsForConfig(v)
                                             end
                                         end)
@@ -3382,6 +5055,9 @@ if CLIENT then
                                         v.OriginalTexture = tex
                                         if materialCache[fingerprint] then
                                             materialCache[fingerprint].originalTexture = tex
+                                        end
+                                        if clientState.shareableMaterials[fingerprint] then
+                                            clientState.shareableMaterials[fingerprint].originalTexture = tex
                                         end
                                         triggerHoloSwapsForConfig(v)
                                     else
@@ -3515,6 +5191,9 @@ if CLIENT then
                     v.mat = mat
                     v.SharedMaterial = mat
                     v.isFallbackMat = not isNewCustomMat
+                    v.isBorrowedMat = false
+                    v.borrowedFromChip = nil
+                    v.borrowedFingerprint = nil
                     v.isIsolatedMaterial = false
                     v.isolatedMat = nil
                     
@@ -3524,7 +5203,19 @@ if CLIENT then
                             mat = mat,
                             originalTexture = v.OriginalTexture,
                             preloadedSwaps = v.preloadedSwaps,
+                            isBorrowed = false,
+                            borrowedFromChip = nil
                         }
+                        if allowCrossShare and mat.getName then
+                            local mName = mat:getName()
+                            if type(mName) == "string" and mName ~= "" then
+                                clientState.shareableMaterials[fingerprint] = {
+                                    mat = mat,
+                                    matName = mName,
+                                    originalTexture = v.OriginalTexture
+                                }
+                            end
+                        end
                     end
                     uniqueMaterials = uniqueMaterials + 1
                     end -- end of else (cache miss)
@@ -3536,12 +5227,14 @@ if CLIENT then
                     v.isolatedMat = nil
                 end
                 
-                if v.ColorCommand and currentCommandColors[v.ColorCommand:lower()] then
+                if v.ColorCommand and currentCommandColors[v.ColorCommand:lower()] and not currentCommandColors[v.ColorCommand:lower()]._fromDefault then
                     local state = currentCommandColors[v.ColorCommand:lower()]
                     applyColorCommandUpdate(v, state.color, state.phongTint, state.envMapTint, state.phongMult, state.envMapMult)
                 end
 
-                if v.meshData and #v.meshData > 0 then
+                if v._prebuiltObj and v.holoMeshes and #v.holoMeshes > 0 then
+                    builtCount = builtCount + 1
+                elseif v.meshData and #v.meshData > 0 then
                     local shouldMergeGroups = true
                     if activeConfig and activeConfig.MergeObjGroups == false then
                         shouldMergeGroups = false
@@ -3692,7 +5385,7 @@ if CLIENT then
                                             end
                                             if tokens >= 3 then
                                                 estTris = estTris + (tokens - 2)
-                                                if estTris > 9000 then
+                                                if estTris > 20000 then
                                                     tooLarge = true
                                                     break
                                                 end
@@ -3870,6 +5563,10 @@ if CLIENT then
         local urlToMeshes = {}
         local requestQueue = {}
         local retryCounts = {}
+        local mtlUrlToMeshes = {}
+        local mtlRequestQueue = {}
+        local mtlRetryCounts = {}
+        local mtlDownloadedData = {}
         local inFlight = 0
         local pendingRetries = 0
 
@@ -3884,12 +5581,32 @@ if CLIENT then
         progressData.downloadProgress = 0
         clientState.touchLoadHeartbeat()
 
+        local function queueMtlUrl(mtlUrl, meshCfg)
+            if type(mtlUrl) ~= "string" or mtlUrl == "" then return end
+            mtlUrl = MtlHelper.sanitizeURL(mtlUrl)
+            meshCfg._resolvedMtlUrl = mtlUrl
+            if mtlDownloadedData[mtlUrl] then
+                meshCfg.mtlData = mtlDownloadedData[mtlUrl]
+                return
+            end
+            if not mtlUrlToMeshes[mtlUrl] then
+                mtlUrlToMeshes[mtlUrl] = { meshCfg }
+                table.insert(mtlRequestQueue, mtlUrl)
+            else
+                table.insert(mtlUrlToMeshes[mtlUrl], meshCfg)
+            end
+        end
+
         for k, v in ipairs(meshes) do
             if not urlToMeshes[v.mdl] then
                 urlToMeshes[v.mdl] = { { idx = k, mesh = v } }
                 table.insert(requestQueue, v.mdl)
             else
                 table.insert(urlToMeshes[v.mdl], { idx = k, mesh = v })
+            end
+
+            if type(v.mtl) == "string" and v.mtl ~= "" and v.mtl:lower() ~= "auto" then
+                queueMtlUrl(v.mtl, v)
             end
         end
 
@@ -3901,64 +5618,152 @@ if CLIENT then
             local activeRequests = http.getActiveRequests()
             local maxRequests = http.getMaximumRequests()
 
-            while activeRequests < maxRequests and #requestQueue > 0 do
-                local url = table.remove(requestQueue, 1)
-                local meshList = urlToMeshes[url] or {}
-                
-                local meshFileName = url:match("[^/]+$") or "Mesh"
-                meshFileName = meshFileName:gsub("%%20", " "):gsub("%.obj$", "")
-                progressData.currentMeshName = meshFileName
-                
-                if debugPrints then 
-                    print(W, "Downloading mesh file ", G, meshFileName, W, " for ", G, #meshList, W, " mesh entries") 
-                end
+            while activeRequests < maxRequests and (#requestQueue > 0 or #mtlRequestQueue > 0) do
+                if #requestQueue > 0 then
+                    local url = table.remove(requestQueue, 1)
+                    local meshList = urlToMeshes[url] or {}
+                    
+                    local meshFileName = url:match("[^/]+$") or "Mesh"
+                    meshFileName = meshFileName:gsub("%%20", " "):gsub("%.obj$", "")
+                    progressData.currentMeshName = meshFileName
+                    
+                    if debugPrints then 
+                        print(W, "Downloading mesh file ", G, meshFileName, W, " for ", G, #meshList, W, " mesh entries") 
+                    end
 
-                inFlight = inFlight + 1
-                local reqDone = false
-                local function finishReq(isOk, data, err)
-                    if reqDone then return end
-                    reqDone = true
-                    inFlight = math.max(0, inFlight - 1)
-                    clientState.touchLoadHeartbeat()
-                    if not isOk or not data or #data == 0 or data[1] == "<" or data[1] == "{" then
-                        if (retryCounts[url] or 0) < 1 then
-                            retryCounts[url] = (retryCounts[url] or 0) + 1
-                            pendingRetries = pendingRetries + 1
-                            if debugPrints then print(W, "Retrying mesh download ", G, meshFileName, W, " (", R, tostring(err or "Invalid format"), W, ") in 1.0s...") end
-                            timer.simple(1.0, function()
-                                pendingRetries = math.max(0, pendingRetries - 1)
-                                if isValid(chip()) then
-                                    table.insert(requestQueue, url)
-                                    processQueue()
-                                end
-                            end)
+                    inFlight = inFlight + 1
+                    local reqDone = false
+                    local function finishReq(isOk, data, err)
+                        if reqDone then return end
+                        reqDone = true
+                        inFlight = math.max(0, inFlight - 1)
+                        clientState.touchLoadHeartbeat()
+                        if not isOk or not data or #data == 0 or data[1] == "<" or data[1] == "{" then
+                            if (retryCounts[url] or 0) < 1 then
+                                retryCounts[url] = (retryCounts[url] or 0) + 1
+                                pendingRetries = pendingRetries + 1
+                                if debugPrints then print(W, "Retrying mesh download ", G, meshFileName, W, " (", R, tostring(err or "Invalid format"), W, ") in 1.0s...") end
+                                timer.simple(1.0, function()
+                                    pendingRetries = math.max(0, pendingRetries - 1)
+                                    if isValid(chip()) then
+                                        table.insert(requestQueue, url)
+                                        processQueue()
+                                    end
+                                end)
+                            else
+                                failCount = failCount + #meshList
+                                if debugPrints then print(true, W, "Failed to download mesh ", G, meshFileName, W, ": ", R, tostring(err or "Invalid format")) end
+                            end
                         else
-                            failCount = failCount + #meshList
-                            if debugPrints then print(true, W, "Failed to download mesh ", G, meshFileName, W, ": ", R, tostring(err or "Invalid format")) end
+                            local objDir = nil
+                            local mtllibFile = nil
+                            local checkedMtllib = false
+                            for _, entry in ipairs(meshList) do
+                                local mCfg = entry.mesh
+                                mCfg.meshData = data
+                                -- Auto-derive .mtl URL when mtl = true or mtl = "auto"
+                                if mCfg.mtl == true or (type(mCfg.mtl) == "string" and mCfg.mtl:lower() == "auto") then
+                                    if not checkedMtllib then
+                                        objDir = MtlHelper.getUrlDirectory(url)
+                                        mtllibFile = MtlHelper.extractMtllibFromObj(data)
+                                        checkedMtllib = true
+                                    end
+                                    local derivedMtl = nil
+                                    if mtllibFile and objDir ~= "" then
+                                        derivedMtl = MtlHelper.resolveTextureURL(mtllibFile, objDir, true, nil)
+                                    elseif type(url) == "string" and url:sub(1, 4) == "http" then
+                                        local qIdx = string.find(url, "?", 1, true)
+                                        local basePart = qIdx and url:sub(1, qIdx - 1) or url
+                                        local queryPart = qIdx and url:sub(qIdx) or ""
+                                        if basePart:sub(-4):lower() == ".obj" then
+                                            derivedMtl = basePart:sub(1, -5) .. ".mtl" .. queryPart
+                                        else
+                                            derivedMtl = basePart .. ".mtl" .. queryPart
+                                        end
+                                    end
+                                    if derivedMtl then
+                                        queueMtlUrl(derivedMtl, mCfg)
+                                    end
+                                end
+                            end
+                            downloadCount = downloadCount + #meshList
+                            if debugPrints then print(W, "Successfully downloaded mesh ", G, meshFileName, W, ", size: ", G, math.round(#data / 1048576, 3) .. "mb") end
                         end
-                    else
-                        for _, entry in ipairs(meshList) do
-                            entry.mesh.meshData = data
-                        end
-                        downloadCount = downloadCount + #meshList
-                        if debugPrints then print(W, "Successfully downloaded mesh ", G, meshFileName, W, ", size: ", G, math.round(#data / 1048576, 3) .. "mb") end
+                        processQueue()
                     end
-                    processQueue()
+
+                    -- Safety timeout in case an HTTP request stalls without invoking either callback
+                    timer.simple(15.0, function()
+                        if not reqDone and isValid(chip()) then
+                            finishReq(false, nil, "HTTP timeout (15s)")
+                        end
+                    end)
+
+                    http.get(url, function(data)
+                        finishReq(true, data, nil)
+                    end, function(err)
+                        finishReq(false, nil, err)
+                    end)
+                    activeRequests = activeRequests + 1
+                else
+                    local mtlUrl = table.remove(mtlRequestQueue, 1)
+                    local mList = mtlUrlToMeshes[mtlUrl] or {}
+                    local mtlFileName = (mtlUrl:match("[^/]+$") or "Material.mtl"):gsub("%%20", " ")
+                    progressData.currentMeshName = mtlFileName
+
+                    if debugPrints then
+                        print(W, "Downloading MTL file ", G, mtlFileName, W, " for ", G, #mList, W, " mesh entries")
+                    end
+
+                    inFlight = inFlight + 1
+                    local reqDone = false
+                    local function finishMtlReq(isOk, data, err)
+                        if reqDone then return end
+                        reqDone = true
+                        inFlight = math.max(0, inFlight - 1)
+                        clientState.touchLoadHeartbeat()
+                        if not isOk or not data or #data == 0 or data[1] == "<" or data[1] == "{" then
+                            if (mtlRetryCounts[mtlUrl] or 0) < 1 then
+                                mtlRetryCounts[mtlUrl] = (mtlRetryCounts[mtlUrl] or 0) + 1
+                                pendingRetries = pendingRetries + 1
+                                if debugPrints then print(W, "Retrying MTL download ", G, mtlFileName, W, " (", R, tostring(err or "Invalid format"), W, ") in 1.0s...") end
+                                timer.simple(1.0, function()
+                                    pendingRetries = math.max(0, pendingRetries - 1)
+                                    if isValid(chip()) then
+                                        table.insert(mtlRequestQueue, mtlUrl)
+                                        processQueue()
+                                    end
+                                end)
+                            else
+                                if player() == owner() or debugPrints then
+                                    print(R, "[MeshLoader] Failed to download MTL ", mtlFileName, ": ", tostring(err or "Invalid format"), " (using base/manual settings)")
+                                end
+                            end
+                        else
+                            mtlDownloadedData[mtlUrl] = data
+                            for _, mCfg in ipairs(mList) do
+                                mCfg.mtlData = data
+                            end
+                            if debugPrints then
+                                print(W, "Successfully downloaded MTL ", G, mtlFileName, W, ", size: ", G, math.round(#data / 1024, 2) .. "kb")
+                            end
+                        end
+                        processQueue()
+                    end
+
+                    timer.simple(15.0, function()
+                        if not reqDone and isValid(chip()) then
+                            finishMtlReq(false, nil, "HTTP timeout (15s)")
+                        end
+                    end)
+
+                    http.get(mtlUrl, function(data)
+                        finishMtlReq(true, data, nil)
+                    end, function(err)
+                        finishMtlReq(false, nil, err)
+                    end)
+                    activeRequests = activeRequests + 1
                 end
-
-                -- Safety timeout in case an HTTP request stalls without invoking either callback
-                timer.simple(15.0, function()
-                    if not reqDone and isValid(chip()) then
-                        finishReq(false, nil, "HTTP timeout (15s)")
-                    end
-                end)
-
-                http.get(url, function(data)
-                    finishReq(true, data, nil)
-                end, function(err)
-                    finishReq(false, nil, err)
-                end)
-                activeRequests = activeRequests + 1
             end
         end
 
@@ -3967,7 +5772,7 @@ if CLIENT then
                 timer.remove("downloadMeshes")
                 return
             end
-            if #requestQueue == 0 and inFlight == 0 and pendingRetries == 0 then
+            if #requestQueue == 0 and #mtlRequestQueue == 0 and inFlight == 0 and pendingRetries == 0 then
                 timer.remove("downloadMeshes")
                 if downloadCount > 0 then
                     if debugPrints then print(W, "All available meshes downloaded: ", G, downloadCount, "/", #meshes) end
@@ -4110,72 +5915,60 @@ if CLIENT then
         end
         
         activeConfig = config
-        
-        -- Sanitize all URLs in meshes before any downloads
-        local function sanitizeURL(url)
-            if type(url) ~= "string" or url == "" then return url end
-            
-            -- GitHub: convert browser links to raw content links
-            if url:find("github.com") and not url:find("raw.githubusercontent.com") then
-                url = string.replace(url, "github.com", "raw.githubusercontent.com")
-                url = string.replace(url, "/blob/", "/")
-                url = string.replace(url, "/raw/", "/")
-            end
-            
-            -- Dropbox: convert www/browser links to direct download links
-            if url:find("dropbox.com") then
-                url = string.replace(url, "www.dropbox.com", "dl.dropboxusercontent.com")
-                url = string.replace(url, "?dl=0", "")
-                url = string.replace(url, "&dl=0", "")
-            end
-            
-            -- Google Drive: convert sharing links to direct download
-            -- Handles: https://drive.google.com/file/d/FILE_ID/view?...
-            if url:find("drive.google.com/file/d/") then
-                local fileId = url:match("drive.google.com/file/d/([^/]+)")
-                if fileId then
-                    url = "https://drive.google.com/uc?export=download&id=" .. fileId
-                end
-            end
-            -- Handles: https://drive.google.com/open?id=FILE_ID
-            if url:find("drive.google.com/open%?id=") then
-                local fileId = url:match("id=([^&]+)")
-                if fileId then
-                    url = "https://drive.google.com/uc?export=download&id=" .. fileId
-                end
-            end
-            
-            return url
+        if config and config.meshes then
+            expandClonedMeshes(config.meshes)
+            if config.downloadStatus then config.downloadStatus.total = #config.meshes end
+            if config.progressData then config.progressData.totalMeshes = #config.meshes end
         end
         
-        local function sanitizeMeshURLs(meshes)
-            for _, v in ipairs(meshes) do
-                v.mdl = sanitizeURL(v.mdl)
-                v.texture = sanitizeURL(v.texture)
-                if v.BumpMapLink then v.BumpMapLink = sanitizeURL(v.BumpMapLink) end
-                if v.EnvMapLink then v.EnvMapLink = sanitizeURL(v.EnvMapLink) end
-                if v.PhongExponentTexture then v.PhongExponentTexture = sanitizeURL(v.PhongExponentTexture) end
-                if v.DetailLink then v.DetailLink = sanitizeURL(v.DetailLink) end
-                
-                if v.TextureSwaps and type(v.TextureSwaps) == "table" then
-                    local flattened = {}
-                    local function extractSwaps(tbl)
-                        for k, d in pairs(tbl) do
-                            if k == "TextureSwaps" and type(d) == "table" then
-                                extractSwaps(d)
-                            elseif type(d) == "table" or type(d) == "string" then
-                                flattened[k] = d
-                            end
+        -- Sanitize all URLs in meshes before any downloads
+        local sanitizeURL = MtlHelper.sanitizeURL
+        
+        local function sanitizeSingleEntryURLs(v)
+            if type(v) ~= "table" then return end
+            if type(v.mdl) == "string" then v.mdl = sanitizeURL(v.mdl) end
+            if type(v.mtl) == "string" and v.mtl:lower() ~= "auto" then v.mtl = sanitizeURL(v.mtl) end
+            if type(v.TextureBaseURL) == "string" and v.TextureBaseURL ~= "" then
+                v.TextureBaseURL = sanitizeURL(v.TextureBaseURL):gsub("/+$", "")
+            end
+            if type(v.texture) == "string" then v.texture = sanitizeURL(v.texture) end
+            if type(v.BumpMapLink) == "string" then v.BumpMapLink = sanitizeURL(v.BumpMapLink) end
+            if type(v.EnvMapLink) == "string" then v.EnvMapLink = sanitizeURL(v.EnvMapLink) end
+            if type(v.PhongExponentTexture) == "string" then v.PhongExponentTexture = sanitizeURL(v.PhongExponentTexture) end
+            if type(v.DetailLink) == "string" then v.DetailLink = sanitizeURL(v.DetailLink) end
+            if type(v.WheelBlurTexture) == "string" then v.WheelBlurTexture = sanitizeURL(v.WheelBlurTexture) end
+            
+            if v.TextureSwaps and type(v.TextureSwaps) == "table" then
+                local flattened = {}
+                local function extractSwaps(tbl)
+                    for k, d in pairs(tbl) do
+                        if k == "TextureSwaps" and type(d) == "table" then
+                            extractSwaps(d)
+                        elseif type(d) == "table" or type(d) == "string" then
+                            flattened[k] = d
                         end
                     end
-                    extractSwaps(v.TextureSwaps)
-                    v.TextureSwaps = flattened
+                end
+                extractSwaps(v.TextureSwaps)
+                v.TextureSwaps = flattened
 
-                    for swapName, swapData in pairs(v.TextureSwaps) do
-                        if type(swapData) == "table" and swapData.texture then
-                            swapData.texture = sanitizeURL(swapData.texture)
-                        elseif type(swapData) == "string" then
-                            v.TextureSwaps[swapName] = sanitizeURL(swapData)
+                for swapName, swapData in pairs(v.TextureSwaps) do
+                    if type(swapData) == "table" and swapData.texture then
+                        swapData.texture = sanitizeURL(swapData.texture)
+                    elseif type(swapData) == "string" then
+                        v.TextureSwaps[swapName] = sanitizeURL(swapData)
+                    end
+                end
+            end
+        end
+
+        local function sanitizeMeshURLs(meshes)
+            for _, v in ipairs(meshes) do
+                sanitizeSingleEntryURLs(v)
+                if type(v.Materials) == "table" then
+                    for _, matOverride in pairs(v.Materials) do
+                        if type(matOverride) == "table" then
+                            sanitizeSingleEntryURLs(matOverride)
                         end
                     end
                 end
@@ -4190,6 +5983,7 @@ if CLIENT then
             if mat and mat.destroy then pcall(function() mat:destroy() end) end
         end
         clientState.createdMaterials = {}
+        clientState.shareableMaterials = {}
         clientState.warnedMatLimit = false
         if clientState.progressRTName and render and render.destroyRenderTarget then
             pcall(render.destroyRenderTarget, clientState.progressRTName)
@@ -4367,11 +6161,18 @@ if CLIENT then
         end
         globalSetCubeMap = forceUpdateAllCubemaps
         -- Initialize color commands and dynamic bodykit parts from chip configuration
-        registeredColorCommands = {}
-        defaultCommandColors = {}
-        registeredParts = {}
-        activePartVariants = activePartVariants or {}
-        for _, v in ipairs(config.meshes) do
+        -- Wrapped in a reusable helper so MTL-expanded submeshes re-register commands, defaults, and parts identically
+        clientState.rebuildMeshMetadata = function(meshesList)
+            for k in pairs(registeredColorCommands) do registeredColorCommands[k] = nil end
+            for k in pairs(defaultCommandColors) do defaultCommandColors[k] = nil end
+            for k in pairs(registeredParts) do registeredParts[k] = nil end
+            for k, st in pairs(currentCommandColors) do
+                if type(st) == "table" and st._fromDefault then
+                    currentCommandColors[k] = nil
+                end
+            end
+            activePartVariants = activePartVariants or {}
+            for _, v in ipairs(meshesList or {}) do
             local parsedColor = nil
             if v.ColorAndAlpha then
                 if type(v.ColorAndAlpha) == "Color" then
@@ -4526,7 +6327,7 @@ if CLIENT then
                 end
                 
                 -- If we already have a color from a previous sync (e.g. late join), apply it to config pre-emptively
-                if currentCommandColors[cmdLower] then
+                if currentCommandColors[cmdLower] and not currentCommandColors[cmdLower]._fromDefault then
                     local state = currentCommandColors[cmdLower]
                     local newCol = state.color
                     v.ColorAndAlpha = Color(newCol.r, newCol.g, newCol.b, newCol.a or v.OriginalColor.a or 255)
@@ -4541,8 +6342,9 @@ if CLIENT then
                     if state.envMapContrast ~= nil then v.EnvMapContrast = state.envMapContrast end
                     if state.envMapSaturation ~= nil then v.EnvMapSaturation = state.envMapSaturation end
                     if state.envMapFresnel ~= nil then v.EnvMapFresnel = state.envMapFresnel end
-                else
+                elseif not currentCommandColors[cmdLower] then
                     currentCommandColors[cmdLower] = {
+                        _fromDefault = true,
                         color = Color(baseCol.r, baseCol.g, baseCol.b, baseCol.a or 255),
                         phongTint = pt,
                         envMapTint = et,
@@ -4558,7 +6360,9 @@ if CLIENT then
                     }
                 end
             end
+            end
         end
+        clientState.rebuildMeshMetadata(config.meshes)
 
         sendColorUpdate = function(cmdLower)
             if player() ~= owner() then return end
@@ -5336,58 +7140,79 @@ if CLIENT then
 
                         if v.Color2 then mat:setVector("$color2", v.Color2) end
 
-                        -- Base Texture
-                        if v.OriginalTexture then
-                            mat:setTexture("$basetexture", v.OriginalTexture)
-                        elseif v.SharedMaterial and v.SharedMaterial.getTexture and v.SharedMaterial:getTexture("$basetexture") then
-                            mat:setTexture("$basetexture", v.SharedMaterial:getTexture("$basetexture"))
-                        elseif v.texture and v.texture:sub(1, 4) == "http" then
-                            applyUrlTexture(mat, "$basetexture", v.texture, function(tex)
-                                if tex then v.OriginalTexture = tex end
-                            end)
-                        elseif v.texture and v.texture ~= "" then
-                            mat:setTexture("$basetexture", v.texture)
-                        elseif v.Material and v.Material ~= "" then
-                            local okM, loadedM = pcall(material.load, v.Material)
-                            if okM and loadedM and loadedM.getTexture and loadedM:getTexture("$basetexture") then
-                                mat:setTexture("$basetexture", loadedM:getTexture("$basetexture"))
+                        -- Base Texture (prefer already-resolved OriginalTexture, then temp cache/VTF, then setTextureURL)
+                        local function bindRecreatedSlot(slot, urlOrPath, isBase)
+                            if type(urlOrPath) ~= "string" or urlOrPath == "" then return end
+                            if urlOrPath:lower():find("%.vtf") then
+                                queueVtfDownload(urlOrPath, function(path)
+                                    if path and mat and mat.setTexture then
+                                        pcall(function() mat:setTexture(slot, path) end)
+                                        if isBase then v.OriginalTexture = path end
+                                    end
+                                end)
+                            elseif urlOrPath:sub(1, 4) == "http" then
+                                local isImg = urlOrPath:lower():find("%.png") or urlOrPath:lower():find("%.jpg") or urlOrPath:lower():find("%.jpeg")
+                                if shouldDownloadMeshImage(v) and isImg and canWriteTemp() and material.createFromImage then
+                                    queueImageDownload(urlOrPath, function(path)
+                                        if path then
+                                            loadCachedImageTexture(path, function(tex)
+                                                if tex and mat and mat.setTexture then
+                                                    pcall(function() mat:setTexture(slot, tex) end)
+                                                    if isBase then v.OriginalTexture = tex end
+                                                else
+                                                    applyUrlTexture(mat, slot, urlOrPath, isBase and function(uTex) if uTex then v.OriginalTexture = uTex end end or nil)
+                                                end
+                                            end)
+                                        else
+                                            applyUrlTexture(mat, slot, urlOrPath, isBase and function(uTex) if uTex then v.OriginalTexture = uTex end end or nil)
+                                        end
+                                    end)
+                                else
+                                    applyUrlTexture(mat, slot, urlOrPath, isBase and function(uTex) if uTex then v.OriginalTexture = uTex end end or nil)
+                                end
+                            else
+                                local okM, loadedM = pcall(material.load, urlOrPath)
+                                if okM and loadedM and loadedM.getTexture then
+                                    local srcSlot = (slot == "$bumpmap") and "$bumpmap" or "$basetexture"
+                                    local t = loadedM:getTexture(srcSlot)
+                                    if t then
+                                        pcall(function() mat:setTexture(slot, t) end)
+                                        if isBase then v.OriginalTexture = t end
+                                    end
+                                else
+                                    pcall(function() mat:setTexture(slot, urlOrPath) end)
+                                end
                             end
+                        end
+
+                        if v.OriginalTexture and v.OriginalTexture ~= "models/debug/debugwhite" and v.OriginalTexture ~= "hunter/myplastic" then
+                            pcall(function() mat:setTexture("$basetexture", v.OriginalTexture) end)
+                        elseif v.texture and v.texture ~= "" then
+                            bindRecreatedSlot("$basetexture", v.texture, true)
+                        elseif v.Material and v.Material ~= "" then
+                            bindRecreatedSlot("$basetexture", v.Material, true)
                         end
 
                         -- BumpMap
                         if v.BumpMapLink and v.BumpMapLink ~= "" then
-                            if v.BumpMapLink:sub(1, 4) == "http" then
-                                applyUrlTexture(mat, "$bumpmap", v.BumpMapLink)
-                            else
-                                mat:setTexture("$bumpmap", v.BumpMapLink)
-                            end
+                            bindRecreatedSlot("$bumpmap", v.BumpMapLink, false)
+                        elseif v.UseIngameBumpMapp and v.BumpMapTexture and v.BumpMapTexture ~= "" then
+                            bindRecreatedSlot("$bumpmap", v.BumpMapTexture, false)
                         end
 
                         -- EnvMapMask
                         if v.EnvMapLink and v.EnvMapLink ~= "" then
-                            if v.EnvMapLink:sub(1, 4) == "http" then
-                                applyUrlTexture(mat, "$envmapmask", v.EnvMapLink)
-                            else
-                                mat:setTexture("$envmapmask", v.EnvMapLink)
-                            end
+                            bindRecreatedSlot("$envmapmask", v.EnvMapLink, false)
                         end
 
                         -- PhongExponentTexture
                         if v.PhongExponentTexture and v.PhongExponentTexture ~= "" then
-                            if v.PhongExponentTexture:sub(1, 4) == "http" then
-                                applyUrlTexture(mat, "$phongexponenttexture", v.PhongExponentTexture)
-                            else
-                                mat:setTexture("$phongexponenttexture", v.PhongExponentTexture)
-                            end
+                            bindRecreatedSlot("$phongexponenttexture", v.PhongExponentTexture, false)
                         end
 
                         -- Detail
                         if v.DetailLink and v.DetailLink ~= "" then
-                            if v.DetailLink:sub(1, 4) == "http" then
-                                applyUrlTexture(mat, "$detail", v.DetailLink)
-                            else
-                                mat:setTexture("$detail", v.DetailLink)
-                            end
+                            bindRecreatedSlot("$detail", v.DetailLink, false)
                         end
 
                         -- Matrix
@@ -5408,6 +7233,8 @@ if CLIENT then
 
                         return mat
                     end
+                    clientState.createSubmeshMatFn = createSubmeshMaterial
+                    clientState.forceCubemapsFn = forceUpdateAllCubemaps
 
                     decoupleSubmeshMaterial = function(meshIdx)
                         local v = activeConfig and activeConfig.meshes and activeConfig.meshes[meshIdx]
@@ -5426,6 +7253,9 @@ if CLIENT then
                         
                         v.isolatedMat = newMat
                         v.isIsolatedMaterial = true
+                        v.isBorrowedMat = false
+                        v.isFallbackMat = false
+                        v.borrowedFromChip = nil
                         v.mat = newMat
                         
                         -- Update holograms immediately
@@ -5785,6 +7615,9 @@ if CLIENT then
             local cId = chip():entIndex()
             timer.remove("MeshLoader_LoadQueuePoll_" .. cId)
             timer.remove("MeshLoader_LoadReleaseWait_" .. cId)
+            hook.remove("think", "MeshLoader_StutterWatch_" .. cId)
+            hook.remove("think", "MeshLoader_HoloRecover_" .. cId)
+            hook.remove("PostDrawTranslucentRenderables", "MeshLoader_DrawOrder_" .. cId)
             if _G.MeshLoaderRegistry then
                 _G.MeshLoaderRegistry[cId] = nil
             end
@@ -5803,6 +7636,8 @@ if CLIENT then
                 end
             end
         end
+        local hadSharedMats = clientState.shareableMaterials and next(clientState.shareableMaterials) ~= nil
+        local removedChipId = isValid(chip()) and chip():entIndex() or 0
         if clientState.createdMaterials then
             for mat in pairs(clientState.createdMaterials) do
                 if mat and mat.destroy then
@@ -5810,9 +7645,13 @@ if CLIENT then
                 end
             end
             clientState.createdMaterials = {}
-        clientState.warnedMatLimit = false
+            clientState.warnedMatLimit = false
         end
+        clientState.shareableMaterials = {}
         materialCache = {}
+        if hadSharedMats and removedChipId > 0 and hook and hook.runRemote then
+            pcall(hook.runRemote, nil, "MeshLoader.MatOwnerRemoved", removedChipId)
+        end
     end)
 
     _G.MeshLoaderCore = {
@@ -6252,6 +8091,9 @@ else -- SERVER
     
 
     local function initServer(config)
+        if config and config.meshes then
+            expandClonedMeshes(config.meshes)
+        end
         trackedParentEntities = {}
         trackedNormalInputs = {}
         lastParentEntities = {}
@@ -6262,49 +8104,59 @@ else -- SERVER
         local usedInputs = { ["Base"] = true, ["Chips"] = true }
         serverUpdateRate = config.UpdateRate and (1 / config.UpdateRate) or 0.1
         
-        -- Dynamically collect Parent and TextureSwap inputs
-        if config and config.meshes then
-            for _, meshData in ipairs(config.meshes) do
-                if meshData.Parent and type(meshData.Parent) == "string" then
-                    local wireInputName = meshData.Parent
-                    if not usedInputs[wireInputName] then
-                        table.insert(inputNames, wireInputName)
-                        table.insert(inputTypes, "entity")
-                        usedInputs[wireInputName] = true
-                        table.insert(trackedParentEntities, wireInputName)
-                    end
+        -- Dynamically collect Parent, TextureSwap, and Part inputs (including per-material overrides in Materials)
+        local function collectServerInputs(entry)
+            if type(entry) ~= "table" then return end
+            if entry.Parent and type(entry.Parent) == "string" then
+                local wireInputName = entry.Parent
+                if not usedInputs[wireInputName] then
+                    table.insert(inputNames, wireInputName)
+                    table.insert(inputTypes, "entity")
+                    usedInputs[wireInputName] = true
+                    table.insert(trackedParentEntities, wireInputName)
                 end
-                
-                if meshData.AngleFixTarget and type(meshData.AngleFixTarget) == "string" and meshData.AngleFixTarget ~= "Base" then
-                    local wireInputName = meshData.AngleFixTarget
-                    if not usedInputs[wireInputName] then
-                        table.insert(inputNames, wireInputName)
-                        table.insert(inputTypes, "entity")
-                        usedInputs[wireInputName] = true
-                        table.insert(trackedParentEntities, wireInputName)
-                    end
+            end
+
+            if entry.AngleFixTarget and type(entry.AngleFixTarget) == "string" and entry.AngleFixTarget ~= "Base" then
+                local wireInputName = entry.AngleFixTarget
+                if not usedInputs[wireInputName] then
+                    table.insert(inputNames, wireInputName)
+                    table.insert(inputTypes, "entity")
+                    usedInputs[wireInputName] = true
+                    table.insert(trackedParentEntities, wireInputName)
                 end
-                
-                if meshData.TextureSwaps then
-                    for key, data in pairs(meshData.TextureSwaps) do
-                        local inputName = (type(data) == "table" and data.input) or key
-                        if not usedInputs[inputName] then
-                            table.insert(inputNames, inputName)
-                            table.insert(inputTypes, "normal")
-                            usedInputs[inputName] = true
-                            table.insert(trackedNormalInputs, inputName)
-                        end
-                    end
-                end
-                
-                local rawPart = meshData.Part or meshData.part
-                if rawPart and type(rawPart) == "string" and rawPart ~= "" then
-                    local inputName = "Part_" .. rawPart
-                    if not usedInputs[inputName] then
+            end
+
+            if type(entry.TextureSwaps) == "table" then
+                for key, data in pairs(entry.TextureSwaps) do
+                    local inputName = (type(data) == "table" and data.input) or key
+                    if type(inputName) == "string" and not usedInputs[inputName] then
                         table.insert(inputNames, inputName)
                         table.insert(inputTypes, "normal")
                         usedInputs[inputName] = true
                         table.insert(trackedNormalInputs, inputName)
+                    end
+                end
+            end
+
+            local rawPart = entry.Part or entry.part
+            if rawPart and type(rawPart) == "string" and rawPart ~= "" then
+                local inputName = "Part_" .. rawPart
+                if not usedInputs[inputName] then
+                    table.insert(inputNames, inputName)
+                    table.insert(inputTypes, "normal")
+                    usedInputs[inputName] = true
+                    table.insert(trackedNormalInputs, inputName)
+                end
+            end
+        end
+
+        if config and config.meshes then
+            for _, meshData in ipairs(config.meshes) do
+                collectServerInputs(meshData)
+                if type(meshData.Materials) == "table" then
+                    for _, matOv in pairs(meshData.Materials) do
+                        collectServerInputs(matOv)
                     end
                 end
             end
@@ -6330,12 +8182,19 @@ else -- SERVER
         timer.simple(7, forceRebroadcast)
         timer.simple(12, forceRebroadcast)
 
-        -- Dynamically collect ColorCommand inputs
+        -- Dynamically collect ColorCommand inputs (including per-material overrides in Materials)
         registeredCommands = {}
         if config and config.meshes then
             for _, meshData in ipairs(config.meshes) do
-                if meshData.ColorCommand and type(meshData.ColorCommand) == "string" then
+                if meshData.ColorCommand and type(meshData.ColorCommand) == "string" and meshData.ColorCommand ~= "" then
                     registeredCommands[meshData.ColorCommand:lower()] = meshData.ColorCommand
+                end
+                if type(meshData.Materials) == "table" then
+                    for _, matOv in pairs(meshData.Materials) do
+                        if type(matOv) == "table" and matOv.ColorCommand and type(matOv.ColorCommand) == "string" and matOv.ColorCommand ~= "" then
+                            registeredCommands[matOv.ColorCommand:lower()] = matOv.ColorCommand
+                        end
+                    end
                 end
             end
         end
@@ -6428,13 +8287,23 @@ else -- SERVER
                             if swKey:lower() == sName:lower() then foundKey = swKey break end
                         end
                         if not foundKey and config and config.meshes then
+                            local function findSwapInTable(swapsTbl)
+                                if type(swapsTbl) ~= "table" then return nil end
+                                for swKey, swDef in pairs(swapsTbl) do
+                                    local inName = (type(swDef) == "table" and swDef.input) or swKey
+                                    if type(inName) == "string" and (inName:lower() == sName:lower() or tostring(swKey):lower() == sName:lower()) then
+                                        return inName
+                                    end
+                                end
+                                return nil
+                            end
                             for _, mData in ipairs(config.meshes) do
-                                if mData.TextureSwaps then
-                                    for swKey, swDef in pairs(mData.TextureSwaps) do
-                                        local inName = (type(swDef) == "table" and swDef.input) or swKey
-                                        if inName:lower() == sName:lower() or swKey:lower() == sName:lower() then
-                                            foundKey = inName
-                                            break
+                                foundKey = findSwapInTable(mData.TextureSwaps)
+                                if not foundKey and type(mData.Materials) == "table" then
+                                    for _, matOv in pairs(mData.Materials) do
+                                        if type(matOv) == "table" then
+                                            foundKey = findSwapInTable(matOv.TextureSwaps)
+                                            if foundKey then break end
                                         end
                                     end
                                 end

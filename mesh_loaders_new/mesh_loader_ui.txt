@@ -2,11 +2,14 @@
 --@name Starfall Mesh Loader UI Module
 --@author [C17] Red Fox
 
-local UIVersion = "2.26"
+local UIVersion = "2.27"
 
 --[[
 
     Changelog:
+V2.27
+    - Added multi-material OBJ + MTL slot awareness to Tab 3 (Submeshes Inspector): displays [MaterialName] in header & tuning title, shows MTL Slot property, and exports MTL slots as ready-to-paste Materials = { ["MatName"] = { ... } } override chunks
+
 V2.26
     - Removed Classic 2D (Windowed) Booth mode (~750 lines); Booth now runs exclusively in 3D Workshop mode
     - Added live EnvMap Contrast, EnvMap Saturation, and EnvMap Fresnel sliders to Tab 1 (Shaders & EnvMap) and Tab 3 (Material & Shaders)
@@ -2200,7 +2203,14 @@ function _G.MeshLoaderUI.init(ctx)
                 local meshTitle = "Submesh #" .. boothSelectedMesh .. " / " .. totalM
                 if curM then
                     local name = (curM.mdl or ""):match("[^/]+$") or "Mesh"
-                    meshTitle = meshTitle .. "  -  " .. name:gsub("%%20", " ")
+                    name = name:gsub("%%20", " ")
+                    if curM._mtlName then
+                        name = name .. " [" .. curM._mtlName .. "]"
+                    end
+                    if #name > 34 then
+                        name = name:sub(1, 31) .. "..."
+                    end
+                    meshTitle = meshTitle .. "  -  " .. name
                 end
                 render.setFont(fBoothSmall)
                 render.setColor(Color(245, 158, 11, 255))
@@ -2224,7 +2234,13 @@ function _G.MeshLoaderUI.init(ctx)
                 
                 render.setFont(fBoothMain)
                 render.setColor(Color(255, 255, 255, 255))
-                render.drawSimpleText(rightX + 16, rightY + 18, "SUBMESH TUNING: #" .. boothSelectedMesh, 0, 1)
+                local tuningTitle = "SUBMESH TUNING: #" .. boothSelectedMesh
+                if curM and curM._mtlName then
+                    local slotTag = curM._mtlName
+                    if #slotTag > 20 then slotTag = slotTag:sub(1, 17) .. "..." end
+                    tuningTitle = tuningTitle .. " [" .. slotTag .. "]"
+                end
+                render.drawSimpleText(rightX + 16, rightY + 18, tuningTitle, 0, 1)
                 
                 local trX = rightX + 16
                 local trY = rightY + 38
@@ -2267,17 +2283,20 @@ function _G.MeshLoaderUI.init(ctx)
 
                     local pLines = {
                         { label = "Model", val = truncStr(curM.mdl, 26) },
-                        { label = "Texture", val = truncStr(curM.texture, 24) },
-                        { label = "BumpMap", val = truncStr((curM.BumpMapLink ~= "" and curM.BumpMapLink) or (curM.BumpMapTexture ~= "" and curM.BumpMapTexture) or "None", 24) },
-                        { label = "Material", val = curM.isIsolatedMaterial and "Unique Instance" or (sharedCount > 1 and ("Shared (" .. sharedCount .. ")") or "Exclusive") },
-                        { label = "Shader", val = curM.Shader or "VertexLitGeneric" },
-                        { label = "Parent", val = curM.Parent or "Base" },
-                        { label = "ColorCommand", val = curM.ColorCommand or "None" },
-                        { label = "Part Group", val = (curM.Part or "None") .. " | Var: " .. (curM.Variant or 1) },
-                        { label = "FixAngles", val = curM.FixAngles and ("Active (" .. (curM.AngleFixTarget or "Base") .. ")") or "Disabled" },
-                        { label = "WheelBlur", val = curM.WheelBlurTexture and ("RPM " .. (curM.WheelBlurRPM or 300)) or "None" },
-                        { label = "Phong & Rim", val = string.format("B: %.1f | E: %d | R: %.1f", tonumber(curM.PhongBoost) or 1, tonumber(curM.PhongExp) or 64, tonumber(curM.RimLightBoost) or 0.25) },
                     }
+                    if curM._mtlName then
+                        table.insert(pLines, { label = "MTL Slot", val = truncStr(curM._mtlName, 24) })
+                    end
+                    table.insert(pLines, { label = "Texture", val = truncStr(curM.texture, 24) })
+                    table.insert(pLines, { label = "BumpMap", val = truncStr((curM.BumpMapLink ~= "" and curM.BumpMapLink) or (curM.BumpMapTexture ~= "" and curM.BumpMapTexture) or "None", 24) })
+                    table.insert(pLines, { label = "Material", val = curM.isIsolatedMaterial and "Unique Instance" or (sharedCount > 1 and ("Shared (" .. sharedCount .. ")") or "Exclusive") })
+                    table.insert(pLines, { label = "Shader", val = curM.Shader or "VertexLitGeneric" })
+                    table.insert(pLines, { label = "Parent", val = curM.Parent or "Base" })
+                    table.insert(pLines, { label = "ColorCommand", val = curM.ColorCommand or "None" })
+                    table.insert(pLines, { label = "Part Group", val = (curM.Part or "None") .. " | Var: " .. (curM.Variant or 1) })
+                    table.insert(pLines, { label = "FixAngles", val = curM.FixAngles and ("Active (" .. (curM.AngleFixTarget or "Base") .. ")") or "Disabled" })
+                    table.insert(pLines, { label = "WheelBlur", val = curM.WheelBlurTexture and ("RPM " .. (curM.WheelBlurRPM or 300)) or "None" })
+                    table.insert(pLines, { label = "Phong & Rim", val = string.format("B: %.1f | E: %d | R: %.1f", tonumber(curM.PhongBoost) or 1, tonumber(curM.PhongExp) or 64, tonumber(curM.RimLightBoost) or 0.25) })
                     
                     for _, pItem in ipairs(pLines) do
                         render.setFont(fBoothSmall)
@@ -3715,8 +3734,17 @@ function _G.MeshLoaderUI.init(ctx)
                     -- Export Chunk to Console & Clipboard
                     if inRect(bX, btnY + 87, btnW, 28) then
                         local lines = {}
-                        table.insert(lines, "======== [Mesh Loader Submesh #" .. boothSelectedMesh .. " Config Chunk] ========")
-                        table.insert(lines, "{\n    mdl = " .. string.format("%q", curM.mdl or "") .. ",\n    texture = " .. string.format("%q", curM.texture or "") .. ",")
+                        if curM._mtlName then
+                            table.insert(lines, "======== [Mesh Loader MTL Override: " .. curM._mtlName .. "] ========")
+                            table.insert(lines, "-- Paste inside Materials = { ... } for " .. ((curM.mdl or ""):match("[^/]+$") or "mesh"))
+                            table.insert(lines, "[" .. string.format("%q", curM._mtlName) .. "] = {")
+                            if curM.texture and curM.texture ~= "" then
+                                table.insert(lines, "    -- texture = " .. string.format("%q", curM.texture) .. ",")
+                            end
+                        else
+                            table.insert(lines, "======== [Mesh Loader Submesh #" .. boothSelectedMesh .. " Config Chunk] ========")
+                            table.insert(lines, "{\n    mdl = " .. string.format("%q", curM.mdl or "") .. ",\n    texture = " .. string.format("%q", curM.texture or "") .. ",")
+                        end
                         if curM.ColorCommand then table.insert(lines, string.format("    ColorCommand = %q,", curM.ColorCommand)) end
                         if curM.Parent then table.insert(lines, string.format("    Parent = %q,", curM.Parent)) end
                         if curM.Part then table.insert(lines, string.format("    Part = %q,\n    Variant = %d,", curM.Part, curM.Variant or 1)) end
