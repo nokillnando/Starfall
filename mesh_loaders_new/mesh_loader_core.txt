@@ -248,7 +248,11 @@ local function expandClonedMeshes(meshes)
                         for fk, fv in pairs(ov.FixAngles) do
                             merged[fk] = fv
                         end
-                        copy.FixAngles = merged
+                        -- Ignore FixAngles if no axis (pitch/yaw/roll) is actually locked (e.g. { invert = true } left on a spinning wheel)
+                        local hasAxis = (merged.pitch ~= nil and merged.pitch ~= false)
+                            or (merged.yaw ~= nil and merged.yaw ~= false)
+                            or (merged.roll ~= nil and merged.roll ~= false)
+                        copy.FixAngles = hasAxis and merged or nil
                     end
 
                     -- SwapInput shorthand: clones base TextureSwaps and re-points wire input name
@@ -2387,13 +2391,21 @@ if CLIENT then
         return defaultVal or Angle(0, 0, 0)
     end
 
+    local function hasActiveFixAngles(fa)
+        return type(fa) == "table"
+            and ((fa.pitch ~= nil and fa.pitch ~= false)
+                or (fa.yaw ~= nil and fa.yaw ~= false)
+                or (fa.roll ~= nil and fa.roll ~= false))
+    end
+
     local refreshFixAnglesRefs
+    local ensureFixAnglesHook
     local parentedHolograms = {}
     local ensureWheelBlurMonitor
     
     local function registerFixAnglesHolo(holo)
         local cfg = holo.MeshConfig
-        if not cfg or not cfg.FixAngles then return end
+        if not cfg or not hasActiveFixAngles(cfg.FixAngles) then return end
         
         local globalPos = toVector(activeConfig.offsetPos, Vector(0, 0, 0))
         local globalAng = toAngle(activeConfig.offsetAngle, Angle(0, 0, 0))
@@ -2416,6 +2428,7 @@ if CLIENT then
         
         -- Resolve references immediately in case networking arrived before the mesh finished downloading
         refreshFixAnglesRefs()
+        if ensureFixAnglesHook then ensureFixAnglesHook() end
     end
     
     refreshFixAnglesRefs = function()
@@ -2518,8 +2531,11 @@ if CLIENT then
         holo:setScale(combinedScale)
         local rbMin, rbMax = computeHoloRenderBounds(v, combinedScale, activeSwap)
         holo:setRenderBounds(rbMin, rbMax)
+        holo._lastFinalPos = finalPos
+        holo._lastFinalAng = finalAng
+        holo._attachedWhileDormant = (targetParent.isDormant and targetParent:isDormant() == true) or false
         
-        if v and v.FixAngles then
+        if v and hasActiveFixAngles(v.FixAngles) then
             local fixTargetName = v.AngleFixTarget or "Base"
             local fixTarget = (fixTargetName ~= "Base" and resolveParent(fixTargetName)) or base
             if not isValid(fixTarget) then fixTarget = chip() end
@@ -2563,39 +2579,58 @@ if CLIENT then
         end
     end
     
-    -- Render hook (framerate): Compute and apply for frame-perfect visual smoothness
-    hook.add("PreDrawOpaqueRenderables", "MeshLoader_AngleFix", function()
-        local count = #fixAnglesHolos
-        if count == 0 then return end
-        for i = count, 1, -1 do
-            local e = fixAnglesHolos[i]
-            if not isValid(e.holo) then
-                table.remove(fixAnglesHolos, i)
-            else
-                local parent = e.parent
-                if not isValid(parent) then parent = base end
-                local fix = e.fixTarget
-                if not isValid(fix) then fix = base end
-                
-                -- Force parenting to the stable fixTarget (Chassis/Base) instead of the spinning wheel
-                if e.holo:getParent() ~= fix then
-                    e.holo:setParent(fix)
-                end
-                
-                -- Smoothly follow the wheel's interpolated position
-                e.holo:setPos(parent:localToWorld(e.offsetPos))
-                
-                -- Calculate the stable resting angle based on chassis orientation + wheel steer/camber
-                local ang = getRestingAngle(parent, fix, e.fixP, e.fixY, e.fixR, e.invertAxis)
-                
-                local m = Matrix()
-                m:setAngles(ang)
-                m:rotate(e.offsetAng)
-                
-                e.holo:setAngles(m:getAngles())
+    -- Render hook (framerate, works for ALL players without HUD via HologramMatrix!)
+    local fixAnglesHookBound = false
+    ensureFixAnglesHook = function()
+        if fixAnglesHookBound or #fixAnglesHolos == 0 then return end
+        fixAnglesHookBound = true
+        hook.add("HologramMatrix", "MeshLoader_AngleFix", function()
+            local count = #fixAnglesHolos
+            if count == 0 then
+                hook.remove("HologramMatrix", "MeshLoader_AngleFix")
+                fixAnglesHookBound = false
+                return
             end
-        end
-    end)
+            for i = count, 1, -1 do
+                local e = fixAnglesHolos[i]
+                if not isValid(e.holo) then
+                    table.remove(fixAnglesHolos, i)
+                else
+                    local parent = e.parent
+                    if not isValid(parent) and e.parentName then
+                        local rp = resolveParent(e.parentName)
+                        if isValid(rp) then e.parent = rp; parent = rp end
+                    end
+                    if not isValid(parent) then parent = base end
+                    local fix = e.fixTarget
+                    if not isValid(fix) and e.fixTargetName and e.fixTargetName ~= "Base" then
+                        local rf = resolveParent(e.fixTargetName)
+                        if isValid(rf) then e.fixTarget = rf; fix = rf end
+                    end
+                    if not isValid(fix) then fix = base end
+                    
+                    -- Smoothly follow the wheel's interpolated position and resting angle
+                    local targetPos = parent:localToWorld(e.offsetPos)
+                    local ang = getRestingAngle(parent, fix, e.fixP, e.fixY, e.fixR, e.invertAxis)
+                    local m = Matrix()
+                    m:setAngles(ang)
+                    m:rotate(e.offsetAng)
+                    local targetAng = m:getAngles()
+
+                    -- Force parenting to the stable fixTarget (Chassis/Base) instead of the spinning wheel
+                    if e.holo:getParent() ~= fix then
+                        pcall(function() e.holo:setParent(nil) end)
+                        e.holo:setPos(targetPos)
+                        e.holo:setAngles(targetAng)
+                        e.holo:setParent(fix)
+                    else
+                        e.holo:setPos(targetPos)
+                        e.holo:setAngles(targetAng)
+                    end
+                end
+            end
+        end)
+    end
 
     net.receive("sendBase", function()
         local ent = net.readEntity()
@@ -3125,10 +3160,25 @@ if CLIENT then
             end)
         end
 
+        local function isDrawOrderHudActive()
+            return (render and render.isHUDActive and render.isHUDActive()) == true
+        end
+
+        local function syncDrawOrderNoDraw()
+            local useCustomDraw = isDrawOrderHudActive()
+            for i = 1, #drawOrderHolos do
+                local h = drawOrderHolos[i] and drawOrderHolos[i].holo
+                if isValid(h) and h.setNoDraw then
+                    h:setNoDraw(useCustomDraw)
+                end
+            end
+        end
+
         local function registerDrawOrderHolo(holo, v, oldHolo)
             local orderNum = v and tonumber(v.DrawOrder)
             if not orderNum or not isValid(holo) or not holo.setNoDraw or not holo.draw then return end
-            holo:setNoDraw(true)
+            -- PostDrawTranslucentRenderables only fires when HUD is active; never hide holos for non-HUD players!
+            holo:setNoDraw(isDrawOrderHudActive())
             if oldHolo then
                 for i = 1, #drawOrderHolos do
                     if drawOrderHolos[i].holo == oldHolo then
@@ -3177,7 +3227,7 @@ if CLIENT then
             end
             holo:setColor(v.ColorAndAlpha or Color(255))
             if tonumber(v.DrawOrder) and holo.setNoDraw and holo.draw then
-                holo:setNoDraw(true)
+                holo:setNoDraw(isDrawOrderHudActive())
             end
         end
 
@@ -3236,12 +3286,16 @@ if CLIENT then
                         if not isValid(expectedParent) then expectedParent = chip() end
 
                         if isValid(holo) then
-                            local detached = (not v.FixAngles) and isValid(expectedParent) and (holo:getParent() ~= expectedParent)
-                            if forceRebind or detached then
-                                if forceRebind then
+                            local isFix = hasActiveFixAngles(v.FixAngles)
+                            local detached = (not isFix) and isValid(expectedParent) and (holo:getParent() ~= expectedParent)
+                            local forceThis = forceRebind or (rec._needsForceReparent == true)
+                            if forceThis or detached then
+                                rec._needsForceReparent = false
+                                rec._driftCount = 0
+                                if forceThis then
                                     applyInitialHoloVisuals(holo, v, rec.holomesh)
                                 end
-                                updateHoloTransforms(holo, forceRebind)
+                                updateHoloTransforms(holo, forceThis)
                                 if holo.ActiveSwaps and next(holo.ActiveSwaps) and applyHoloSwaps then
                                     applyHoloSwaps(holo)
                                 elseif v.TextureSwaps then
@@ -3273,10 +3327,10 @@ if CLIENT then
                                 end
                                 if not replaced then table.insert(spawnedHolograms, newHolo) end
 
-                                if rec.parentName and not v.FixAngles then
+                                if rec.parentName and not hasActiveFixAngles(v.FixAngles) then
                                     table.insert(parentedHolograms, newHolo)
                                 end
-                                if v.FixAngles then
+                                if hasActiveFixAngles(v.FixAngles) then
                                     registerFixAnglesHolo(newHolo)
                                 end
                                 if tonumber(v.DrawOrder) then
@@ -3335,11 +3389,21 @@ if CLIENT then
 
         local lastParentRetryTime = 0
         local parentRetryCount = 0
+        local parentDormantState = setmetatable({}, { __mode = "k" })
+
+        local function pollEntityDormantWake(ent)
+            if not isValid(ent) or not ent.isDormant then return false, false end
+            local nowDormant = ent:isDormant() == true
+            local wasDormant = parentDormantState[ent]
+            parentDormantState[ent] = nowDormant
+            return (wasDormant == true and not nowDormant), nowDormant
+        end
+
         local function ensureParentReconcileTimer()
             if parentReconcileStarted then return end
             if #spawnedHoloRecords == 0 and #parentedHolograms == 0 and #fixAnglesHolos == 0 and not needsBaseReconcile() then return end
             parentReconcileStarted = true
-            timer.create("meshLocalParentReconcile", 1.5, 0, function()
+            timer.create("meshLocalParentReconcile", 1.0, 0, function()
                 if not isValid(chip()) then
                     timer.remove("meshLocalParentReconcile")
                     parentReconcileStarted = false
@@ -3356,16 +3420,35 @@ if CLIENT then
                         return
                     end
                 end
+
+                -- Area-portal / PVS dormancy wake on base: force clean unparent->snap->reparent sweep for all holos
+                local baseWoke, baseDormant = pollEntityDormantWake(base)
+                if baseWoke then
+                    startHoloRecoverySweep(true)
+                    return
+                end
                 
+                -- Keep DrawOrder visibility synced with HUD state so non-HUD players never get invisible holos
+                if #drawOrderHolos > 0 then
+                    syncDrawOrderNoDraw()
+                end
+
                 -- Refresh refs for any active FixAngles holograms
                 if #fixAnglesHolos > 0 then
                     refreshFixAnglesRefs()
                 end
                 
-                -- Check ALL spawned holograms for detached parents, missing parent mappings, or engine invalidation
+                -- Check ALL spawned holograms for:
+                -- 1) missing parent mappings
+                -- 2) parent PVS / area-portal dormancy wake (true -> false)
+                -- 3) silent Source Engine parent desync (holo:getParent() matches, yet position or rotation drifted)
+                -- 4) detached parent or invalidated hologram
                 local needsRecovery = false
-                local missingParentMapping = false
+                local missingParentMapping = (clientState.baseEntIdx == nil)
                 local chipIdx = isValid(chip()) and chip():entIndex() or 0
+                local checkedParentWake = {}
+                local checkedParentDormant = {}
+
                 for i = 1, #spawnedHoloRecords do
                     local rec = spawnedHoloRecords[i]
                     if rec and rec.cfg then
@@ -3377,10 +3460,51 @@ if CLIENT then
                         end
                         if not isValid(rec.holo) then
                             needsRecovery = true
-                        elseif not rec.cfg.FixAngles then
+                        else
                             local expectedParent = resolveParent(rec.parentName) or base
-                            if isValid(expectedParent) and rec.holo:getParent() ~= expectedParent then
-                                needsRecovery = true
+                            if isValid(expectedParent) then
+                                local woke, isDorm = checkedParentWake[expectedParent], checkedParentDormant[expectedParent]
+                                if woke == nil then
+                                    if expectedParent == base then
+                                        woke, isDorm = baseWoke, baseDormant
+                                    else
+                                        woke, isDorm = pollEntityDormantWake(expectedParent)
+                                    end
+                                    checkedParentWake[expectedParent] = woke
+                                    checkedParentDormant[expectedParent] = isDorm
+                                end
+
+                                if woke or (rec.holo._attachedWhileDormant and not isDorm) then
+                                    -- Wheel/parent just re-entered PVS / area portal (or was dormant when first attached):
+                                    -- force full unparent->snap->reparent + visual rebind
+                                    rec.holo._attachedWhileDormant = false
+                                    rec._needsForceReparent = true
+                                    rec._driftCount = 0
+                                    needsRecovery = true
+                                elseif not hasActiveFixAngles(rec.cfg.FixAngles) then
+                                    if rec.holo:getParent() ~= expectedParent then
+                                        rec._needsForceReparent = true
+                                        rec._driftCount = 0
+                                        needsRecovery = true
+                                    elseif not isDorm and rec.holo._lastFinalPos and rec.holo._lastFinalAng then
+                                        -- Verify hologram is actually still translating & rotating with expectedParent
+                                        local expPos = expectedParent:localToWorld(rec.holo._lastFinalPos)
+                                        local expAng = expectedParent:localToWorldAngles(rec.holo._lastFinalAng)
+                                        local posDrifted = rec.holo:getPos():getDistanceSqr(expPos) > 9.0
+                                        local rotDrifted = (rec.holo:getForward():dot(expAng:getForward()) < 0.985)
+                                            or (rec.holo:getUp():dot(expAng:getUp()) < 0.985)
+                                        if posDrifted or rotDrifted then
+                                            rec._driftCount = (rec._driftCount or 0) + 1
+                                            if rec._driftCount >= 2 then
+                                                rec._needsForceReparent = true
+                                                rec._driftCount = 0
+                                                needsRecovery = true
+                                            end
+                                        else
+                                            rec._driftCount = 0
+                                        end
+                                    end
+                                end
                             end
                         end
                     end
@@ -3564,7 +3688,7 @@ if CLIENT then
                 holomesh = holomesh,
                 parentName = assignedParentName
             })
-            if assignedParentName and not v.FixAngles then
+            if assignedParentName and not hasActiveFixAngles(v.FixAngles) then
                 table.insert(parentedHolograms, holo)
                 ensureParentReconcileTimer()
             end
@@ -3577,7 +3701,7 @@ if CLIENT then
             
             -- Register into optimized render-frequency list if needed
             registerFixAnglesHolo(holo)
-            if v.FixAngles then
+            if hasActiveFixAngles(v.FixAngles) then
                 ensureParentReconcileTimer()
             end
 
@@ -8823,7 +8947,7 @@ else -- SERVER
             if targetPly then
                 net.send(targetPly)
             else
-                net.send(find.allPlayers())
+                net.send()
             end
         end)
     end

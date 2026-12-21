@@ -5,7 +5,7 @@
 --@include mesh_loaders_new/mesh_loader_ui.txt
 
 -- Updated automatically when build_release.py builds to mesh_loaders_new/releases.
-local LOCAL_REVISION = 6
+local LOCAL_REVISION = 7
 -- Bump when core/UI require a new config setting or change an existing setting's meaning.
 -- Backwards-compatible optional settings can keep the same schema.
 local LOCAL_CONFIG_SCHEMA = 1
