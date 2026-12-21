@@ -5,7 +5,7 @@
 --@include mesh_loaders_new/mesh_loader_ui.txt
 
 -- Updated automatically when build_release.py builds to mesh_loaders_new/releases.
-local LOCAL_REVISION = 3
+local LOCAL_REVISION = 4
 -- Bump when core/UI require a new config setting or change an existing setting's meaning.
 -- Backwards-compatible optional settings can keep the same schema.
 local LOCAL_CONFIG_SCHEMA = 1
@@ -17,6 +17,7 @@ local modules = {
 -- Each record contains a decimal byte count, a newline and the exact source.
 -- Compile modules asynchronously before installing hooks or starting the mesh loader.
 local MAX_BYTES = 4 * 1024 * 1024
+local UI_MODULE_PATH = "mesh_loaders_new/mesh_loader_ui.txt"
 
 local function parsePositiveInteger(value)
     if not value or #value > 9 or value:find("[^0-9]") then return end
@@ -32,32 +33,117 @@ local function validVersionStr(value)
     return type(value) == "string" and #value > 0 and #value <= 24 and not value:find("[^0-9%.]")
 end
 
-local function compileBundle(data, skipUI, ready, fail)
-    if type(data) ~= "string" or #data > MAX_BYTES then return fail("Invalid package size") end
-    local compiled, pos, index = {}, 1, 1
+local function extractBundleModules(data)
+    if type(data) ~= "string" or #data > MAX_BYTES then return nil, "Invalid package size" end
+    local extracted, pos = {}, 1
+    for index, path in ipairs(modules) do
+        local stop = data:find("\n", pos, true)
+        if not stop or stop - pos > 7 then return nil, "Invalid module header" end
+        local size = tonumber(data:sub(pos, stop - 1):match("^%d+$") or "")
+        if not size or size < 1 or stop + size > #data then return nil, "Incomplete " .. path end
+        extracted[index] = data:sub(stop + 1, stop + size)
+        pos = stop + size + 1
+    end
+    if pos ~= #data + 1 then return nil, "Unexpected modules in package" end
+    return extracted
+end
+
+local function compileModules(sourceByIndex, skipUI, ready, fail)
+    local compiled, index = {}, 1
     local function compileNext()
         if not isValid(chip()) then return end
         local path = modules[index]
         if not path then
-            if pos ~= #data + 1 then return fail("Unexpected modules in package") end
             return ready(compiled)
         end
-        local stop = data:find("\n", pos, true)
-        if not stop or stop - pos > 7 then return fail("Invalid module header") end
-        local size = tonumber(data:sub(pos, stop - 1):match("^%d+$") or "")
-        if not size or size < 1 or stop + size > #data then return fail("Incomplete " .. path) end
-        local isUI = (path == "mesh_loaders_new/mesh_loader_ui.txt")
-        if isUI and skipUI then
-            pos, index = stop + size + 1, index + 1
+        if path == UI_MODULE_PATH and skipUI then
+            index = index + 1
             return timer.simple(0, compileNext)
         end
-        local source = data:sub(stop + 1, stop + size)
+        local source = sourceByIndex[index]
+        if type(source) ~= "string" or #source == 0 then
+            return fail("Missing source for " .. path)
+        end
         local fn, err = loadstring(source, path)
         if not fn then return fail(tostring(err)) end
-        compiled[path], pos, index = fn, stop + size + 1, index + 1
+        compiled[path] = fn
+        index = index + 1
         timer.simple(0, compileNext)
     end
-    compileNext()
+    timer.simple(0, compileNext)
+end
+
+local function compileBundle(data, skipUI, ready, fail)
+    local extracted, err = extractBundleModules(data)
+    if not extracted then return fail(err) end
+    compileModules(extracted, skipUI, ready, fail)
+end
+
+local function encodeDelta(modSources, wantMask)
+    local parts = {}
+    for i = 1, #modules do
+        if bit.band(wantMask, bit.lshift(1, i - 1)) ~= 0 then
+            local src = modSources[i]
+            if type(src) ~= "string" or #src == 0 then return nil end
+            parts[#parts + 1] = tostring(i) .. "\n" .. tostring(#src) .. "\n" .. src
+        end
+    end
+    if #parts == 0 then return nil end
+    return table.concat(parts)
+end
+
+local function decodeDelta(data)
+    if type(data) ~= "string" or #data == 0 or #data > MAX_BYTES then
+        return nil, "Invalid delta size"
+    end
+    local out, pos = {}, 1
+    while pos <= #data do
+        local nl1 = data:find("\n", pos, true)
+        if not nl1 or nl1 - pos > 3 then return nil, "Invalid delta index" end
+        local idx = tonumber(data:sub(pos, nl1 - 1):match("^%d+$") or "")
+        if not idx or not modules[idx] then return nil, "Unknown delta module" end
+        local nl2 = data:find("\n", nl1 + 1, true)
+        if not nl2 or nl2 - (nl1 + 1) > 7 then return nil, "Invalid delta length" end
+        local size = tonumber(data:sub(nl1 + 1, nl2 - 1):match("^%d+$") or "")
+        if not size or size < 1 or nl2 + size > #data then return nil, "Incomplete delta module" end
+        out[idx] = data:sub(nl2 + 1, nl2 + size)
+        pos = nl2 + size + 1
+    end
+    return out
+end
+
+local function tempCacheName(hash)
+    return "meshloader_upd_" .. string.lower(hash:sub(1, 20)) .. ".txt"
+end
+
+local function readTempCached(hash)
+    if not CLIENT or not file or not file.readTemp or not validDigest(hash) then return nil end
+    local ok, cached = pcall(file.readTemp, tempCacheName(hash))
+    if not ok or type(cached) ~= "string" or #cached == 0 then return nil end
+    if bit.sha256(cached) == hash then
+        return cached
+    end
+    return nil
+end
+
+local function writeTempCached(hash, src)
+    if not CLIENT or not file or not file.writeTemp or not validDigest(hash) or type(src) ~= "string" or #src == 0 then
+        return
+    end
+    if hasPermission and not hasPermission("file.writeTemp") then return end
+    if file.getWriteTempBurstBytes and file.getWriteTempBurstBytes() < #src then return end
+    pcall(file.writeTemp, tempCacheName(hash), src)
+end
+
+local function canClientHttp(url)
+    if not CLIENT or not http or not http.get or type(url) ~= "string" or not url:match("^https://[^/]+") then
+        return false
+    end
+    if hasPermission then
+        local ok, allowed = pcall(hasPermission, "http.get", url)
+        if not ok or not allowed then return false end
+    end
+    return true
 end
 
 local function boot(config, localBundle)
@@ -82,6 +168,7 @@ local function boot(config, localBundle)
     local myChipId = isValid(chip()) and chip():entIndex() or 0
     local loggedUpdateKeys = {}
     local sharedUpdateResult = nil
+    local updateInProgress = nil
 
     local function printOnce(logKey, msg)
         if not SERVER then return end
@@ -112,11 +199,21 @@ local function boot(config, localBundle)
                 if t and (timer.realtime() - t) < 8 then
                     return true
                 end
-            elseif action == "MeshLoader.UpdateResult" and sharedUpdateResult then
-                if (timer.realtime() - sharedUpdateResult.time) < 30
+            elseif action == "MeshLoader.UpdateResult" then
+                if sharedUpdateResult
+                    and (timer.realtime() - sharedUpdateResult.time) < 30
                     and sharedUpdateResult.base == arg1
                     and sharedUpdateResult.schema == arg2 then
-                    return sharedUpdateResult.status, sharedUpdateResult.revision, sharedUpdateResult.package, sharedUpdateResult.remoteCfgVer, sharedUpdateResult.reason
+                    return sharedUpdateResult.status, sharedUpdateResult.revision, sharedUpdateResult.package,
+                        sharedUpdateResult.remoteCfgVer, sharedUpdateResult.reason,
+                        sharedUpdateResult.modSources, sharedUpdateResult.modHashes,
+                        sharedUpdateResult.modRelUrls, sharedUpdateResult.bundleRelUrl, sharedUpdateResult.bundleDigest
+                end
+                if updateInProgress
+                    and (timer.realtime() - updateInProgress.time) < 18
+                    and updateInProgress.base == arg1
+                    and updateInProgress.schema == arg2 then
+                    return "pending"
                 end
             end
         end)
@@ -125,13 +222,13 @@ local function boot(config, localBundle)
     local function start(compiled)
         config._loaderManagedUpdates = true
         if compiled then
-            if needClientUI and compiled["mesh_loaders_new/mesh_loader_ui.txt"] then
-                compiled["mesh_loaders_new/mesh_loader_ui.txt"]()
+            if needClientUI and compiled[UI_MODULE_PATH] then
+                compiled[UI_MODULE_PATH]()
             end
             compiled["mesh_loaders_new/mesh_loader_core.txt"]()
         else
             if needClientUI then
-                dofile("mesh_loaders_new/mesh_loader_ui.txt")
+                dofile(UI_MODULE_PATH)
             end
             dofile("mesh_loaders_new/mesh_loader_core.txt")
         end
@@ -172,42 +269,459 @@ local function boot(config, localBundle)
         return startLocal("Auto-update is off.")
     end
 
+    local base = (opt.baseURL or ""):gsub("/+$", "")
     local reqName = "meshloader_core_request"
-    local repName = "meshloader_core_reply"
-    local reqTimer = "meshloader_core_req_" .. (isValid(chip()) and chip():entIndex() or 0)
+    local metaName = "meshloader_core_meta"
+    local streamReqName = "meshloader_core_stream_req"
+    local streamRepName = "meshloader_core_stream"
 
     if CLIENT then
-        local busy, started = false, false
-        net.receive(repName, function()
-            if started or busy then return end
-            if not net.readBool() then
-                started = true
-                timer.remove(reqTimer)
-                return startLocal("")
+        local reqTimer = "meshloader_core_req_" .. myChipId
+        local resolveTimer = "meshloader_core_res_" .. myChipId
+        local streamTimer = "meshloader_core_stm_" .. myChipId
+        local httpTimer = "meshloader_core_http_" .. myChipId
+
+        local started = false
+        local metaReceived = false
+        local streamBusy = false
+        local httpTried = false
+        local httpActive = false
+
+        local clientModuleCache = {}
+        local clientModulePending = {}
+
+        local remoteHashes = {}
+        local remoteRelUrls = {}
+        local remoteBundleRelUrl = ""
+        local remoteBundleDigest = ""
+        local resolvedSources = {}
+        local neededIndices = {}
+
+        -- Expose verified modules & in-flight state to sibling chips on this client (eliminates duplicate downloads & streams!)
+        if myChipId > 0 then
+            hook.add("remote", "meshloader_cl_ipc_" .. myChipId, function(sender, _, action, hash)
+                if sender == chip() or action ~= "MeshLoader.ClientModule" or type(hash) ~= "string" then return end
+                local cached = clientModuleCache[hash]
+                if cached then
+                    return "ready", cached
+                end
+                local t = clientModulePending[hash]
+                if t and (timer.realtime() - t) < 15 then
+                    return "pending"
+                end
+            end)
+        end
+
+        local function clearTimersAndPending()
+            timer.remove(reqTimer)
+            timer.remove(resolveTimer)
+            timer.remove(streamTimer)
+            timer.remove(httpTimer)
+            for k in pairs(clientModulePending) do
+                clientModulePending[k] = nil
             end
-            busy = true
-            local ok = pcall(net.readStream, function(data)
-                if not data then
-                    busy = false
+        end
+
+        local function querySiblingModule(hash)
+            if not (hook and hook.runRemote) or not validDigest(hash) then return nil, nil end
+            local ok, replies = pcall(hook.runRemote, nil, "MeshLoader.ClientModule", hash)
+            if not ok or type(replies) ~= "table" then return nil, nil end
+            local sawPending = false
+            for _, reply in ipairs(replies) do
+                if reply[1] == "ready" and type(reply[2]) == "string" and #reply[2] > 0 then
+                    return "ready", reply[2]
+                elseif reply[1] == "pending" then
+                    sawPending = true
+                end
+            end
+            if sawPending then return "pending", nil end
+            return nil, nil
+        end
+
+        local function getMissingIndices()
+            local missing = {}
+            for _, idx in ipairs(neededIndices) do
+                if not resolvedSources[idx] then
+                    missing[#missing + 1] = idx
+                end
+            end
+            return missing
+        end
+
+        local function computeWantMask(indices)
+            local mask = 0
+            for _, idx in ipairs(indices) do
+                mask = bit.bor(mask, bit.lshift(1, idx - 1))
+            end
+            return mask
+        end
+
+        local function finishClientStart()
+            if started or not isValid(chip()) then return end
+            started = true
+            clearTimersAndPending()
+            compileModules(resolvedSources, skipUI, function(compiled)
+                if not isValid(chip()) then return end
+                start(compiled)
+            end, function(err)
+                print("[MeshLoader] Downloaded bundle failed to compile on client (" .. tostring(err) .. "), falling back to local.")
+                startLocal("")
+            end)
+        end
+
+        local function cacheVerifiedModule(idx, src, saveTemp)
+            local h = remoteHashes[idx]
+            resolvedSources[idx] = src
+            if validDigest(h) then
+                clientModuleCache[h] = src
+                clientModulePending[h] = nil
+                if saveTemp then
+                    writeTempCached(h, src)
+                end
+            end
+        end
+
+        local function sendStreamRequest()
+            if started or streamBusy or not isValid(chip()) then return end
+            -- Before requesting a stream from server, check if a sibling chip finished while we were waiting
+            for _, idx in ipairs(neededIndices) do
+                if not resolvedSources[idx] then
+                    local st, src = querySiblingModule(remoteHashes[idx])
+                    if st == "ready" and src then
+                        cacheVerifiedModule(idx, src, false)
+                    end
+                end
+            end
+            local missing = getMissingIndices()
+            if #missing == 0 then
+                return finishClientStart()
+            end
+            -- If a sibling chip is actively fetching one of our missing modules, yield to it briefly
+            for _, idx in ipairs(missing) do
+                local st = querySiblingModule(remoteHashes[idx])
+                if st == "pending" then return end
+            end
+            local wantMask = computeWantMask(missing)
+            if wantMask == 0 then return finishClientStart() end
+            for _, idx in ipairs(missing) do
+                local h = remoteHashes[idx]
+                if validDigest(h) then clientModulePending[h] = timer.realtime() end
+            end
+            pcall(function()
+                if net.getBytesLeft() < 64 then return end
+                net.start(streamReqName)
+                net.writeUInt(wantMask, 8)
+                net.send()
+            end)
+        end
+
+        local function startStreamFallback()
+            if started or not isValid(chip()) then return end
+            httpActive = false
+            timer.remove(httpTimer)
+            local missing = getMissingIndices()
+            if #missing == 0 then return finishClientStart() end
+            sendStreamRequest()
+            if not started and isValid(chip()) then
+                timer.create(streamTimer, 1.2, 0, sendStreamRequest)
+            end
+        end
+
+        local function tryDirectClientHttp()
+            if started or httpTried or httpActive or not isValid(chip()) then return startStreamFallback() end
+            httpTried = true
+            local missing = getMissingIndices()
+            if #missing == 0 then return finishClientStart() end
+
+            -- Case A: individual module URLs available (format = "source")
+            local canFetchAllIndividual = (base:match("^https://[^/]+") ~= nil)
+            if canFetchAllIndividual then
+                for _, idx in ipairs(missing) do
+                    local rel = remoteRelUrls[idx]
+                    if type(rel) ~= "string" or rel == "" or not canClientHttp(base .. "/" .. rel) then
+                        canFetchAllIndividual = false
+                        break
+                    end
+                end
+            end
+
+            if canFetchAllIndividual then
+                httpActive = true
+                local pendingCount = #missing
+                local failedAny = false
+
+                local function onModuleHttpDone()
+                    if started or not httpActive then return end
+                    pendingCount = pendingCount - 1
+                    if pendingCount <= 0 then
+                        httpActive = false
+                        timer.remove(httpTimer)
+                        if #getMissingIndices() == 0 then
+                            finishClientStart()
+                        else
+                            startStreamFallback()
+                        end
+                    end
+                end
+
+                local function onModuleHttpFail(idx)
+                    if started or not httpActive then return end
+                    local h = remoteHashes[idx]
+                    if validDigest(h) then clientModulePending[h] = nil end
+                    failedAny = true
+                    onModuleHttpDone()
+                end
+
+                timer.create(httpTimer, 6, 1, function()
+                    if started or not httpActive then return end
+                    for _, idx in ipairs(missing) do
+                        local h = remoteHashes[idx]
+                        if validDigest(h) then clientModulePending[h] = nil end
+                    end
+                    startStreamFallback()
+                end)
+
+                for _, idx in ipairs(missing) do
+                    local expectedHash = remoteHashes[idx]
+                    local fullUrl = base .. "/" .. remoteRelUrls[idx]
+                    if validDigest(expectedHash) then
+                        clientModulePending[expectedHash] = timer.realtime()
+                    end
+                    local function launchOne()
+                        if started or not httpActive or not isValid(chip()) then return end
+                        if http.canRequest and not http.canRequest() then
+                            return timer.simple(0.15, launchOne)
+                        end
+                        local ok = pcall(http.get, fullUrl, function(body, _, _, code)
+                            if started or not httpActive then return end
+                            if code ~= 200 or type(body) ~= "string" or #body == 0 or #body > MAX_BYTES then
+                                return onModuleHttpFail(idx)
+                            end
+                            local normalized = body:gsub("\r\n", "\n")
+                            if bit.sha256(normalized) ~= expectedHash then
+                                return onModuleHttpFail(idx)
+                            end
+                            cacheVerifiedModule(idx, normalized, true)
+                            onModuleHttpDone()
+                        end, function()
+                            onModuleHttpFail(idx)
+                        end)
+                        if not ok then
+                            onModuleHttpFail(idx)
+                        end
+                    end
+                    launchOne()
+                end
+                return
+            end
+
+            -- Case B: bundle-only release (format = "bundle") -> download core.bin directly over HTTP
+            if remoteBundleRelUrl ~= "" and validDigest(remoteBundleDigest) and base:match("^https://[^/]+") then
+                local fullUrl = base .. "/" .. remoteBundleRelUrl
+                if canClientHttp(fullUrl) then
+                    httpActive = true
+                    for _, idx in ipairs(missing) do
+                        local h = remoteHashes[idx]
+                        if validDigest(h) then clientModulePending[h] = timer.realtime() end
+                    end
+                    local function abortBundleHttp()
+                        if started or not httpActive then return end
+                        for _, idx in ipairs(missing) do
+                            local h = remoteHashes[idx]
+                            if validDigest(h) then clientModulePending[h] = nil end
+                        end
+                        startStreamFallback()
+                    end
+                    timer.create(httpTimer, 6, 1, abortBundleHttp)
+                    local function launchBundle()
+                        if started or not httpActive or not isValid(chip()) then return end
+                        if http.canRequest and not http.canRequest() then
+                            return timer.simple(0.15, launchBundle)
+                        end
+                        local ok = pcall(http.get, fullUrl, function(body, _, _, code)
+                            if started or not httpActive then return end
+                            if code ~= 200 or type(body) ~= "string" or #body == 0 or #body > MAX_BYTES then
+                                return abortBundleHttp()
+                            end
+                            if bit.sha256(body) ~= remoteBundleDigest then
+                                return abortBundleHttp()
+                            end
+                            local extracted = extractBundleModules(body)
+                            if not extracted then return abortBundleHttp() end
+                            httpActive = false
+                            timer.remove(httpTimer)
+                            for i = 1, #modules do
+                                if extracted[i] and validDigest(remoteHashes[i]) then
+                                    clientModuleCache[remoteHashes[i]] = extracted[i]
+                                    clientModulePending[remoteHashes[i]] = nil
+                                    writeTempCached(remoteHashes[i], extracted[i])
+                                end
+                            end
+                            for _, idx in ipairs(neededIndices) do
+                                if extracted[idx] then resolvedSources[idx] = extracted[idx] end
+                            end
+                            if #getMissingIndices() == 0 then
+                                finishClientStart()
+                            else
+                                startStreamFallback()
+                            end
+                        end, abortBundleHttp)
+                        if not ok then abortBundleHttp() end
+                    end
+                    launchBundle()
                     return
                 end
-                compileBundle(data, skipUI, function(compiled)
-                    started = true
-                    timer.remove(reqTimer)
-                    start(compiled)
-                end, function(err)
-                    busy = false
-                    started = true
-                    timer.remove(reqTimer)
-                    print("[MeshLoader] Downloaded bundle failed to compile on client (" .. tostring(err) .. "), falling back to local.")
-                    startLocal("")
-                end)
-            end)
-            if not ok then busy = false end
+            end
+
+            -- Fallback: server delta stream
+            startStreamFallback()
+        end
+
+        local function beginResolvePipeline()
+            local checkPos = 1
+            local siblingWaitStart = nil
+
+            local function stepLocalAndCache()
+                if started or not isValid(chip()) then return end
+                local idx = neededIndices[checkPos]
+                if idx then
+                    local h = remoteHashes[idx]
+                    local path = modules[idx]
+                    -- 1. Check sibling chip in-memory IPC cache first (zero cost)
+                    local st, src = querySiblingModule(h)
+                    if st == "ready" and src then
+                        cacheVerifiedModule(idx, src, false)
+                    else
+                        -- 2. Check local script bundled with chip
+                        local localSrc = getScript(path)
+                        if type(localSrc) == "string" and #localSrc > 0 then
+                            localSrc = localSrc:gsub("\r\n", "\n")
+                            if bit.sha256(localSrc) == h then
+                                cacheVerifiedModule(idx, localSrc, false)
+                            end
+                        end
+                        -- 3. Check client session temp cache (survives vehicle respawns)
+                        if not resolvedSources[idx] then
+                            local tempSrc = readTempCached(h)
+                            if tempSrc then
+                                cacheVerifiedModule(idx, tempSrc, false)
+                            end
+                        end
+                    end
+                    checkPos = checkPos + 1
+                    return timer.simple(0, stepLocalAndCache)
+                end
+
+                local missing = getMissingIndices()
+                if #missing == 0 then
+                    return finishClientStart()
+                end
+
+                -- 4. If a sibling chip is currently downloading any missing module, wait briefly so we reuse it with 0 network cost!
+                local anyPending = false
+                for _, mIdx in ipairs(missing) do
+                    local st, src = querySiblingModule(remoteHashes[mIdx])
+                    if st == "ready" and src then
+                        cacheVerifiedModule(mIdx, src, false)
+                    elseif st == "pending" then
+                        anyPending = true
+                    end
+                end
+                missing = getMissingIndices()
+                if #missing == 0 then
+                    return finishClientStart()
+                end
+                if anyPending then
+                    siblingWaitStart = siblingWaitStart or timer.realtime()
+                    if (timer.realtime() - siblingWaitStart) < 12 then
+                        timer.create(resolveTimer, 0.2, 1, stepLocalAndCache)
+                        return
+                    end
+                end
+
+                -- 5. Direct client HTTP (fast CDN path) -> falls back to delta net.writeStream if unavailable
+                tryDirectClientHttp()
+            end
+
+            timer.simple(0, stepLocalAndCache)
+        end
+
+        net.receive(metaName, function()
+            if started or metaReceived then return end
+            metaReceived = true
+            timer.remove(reqTimer)
+
+            local hasUpdate = net.readBool()
+            if not hasUpdate then
+                started = true
+                clearTimersAndPending()
+                return startLocal("")
+            end
+
+            local _rev = net.readUInt(32)
+            local count = net.readUInt(8)
+            if count ~= #modules then
+                started = true
+                clearTimersAndPending()
+                return startLocal("")
+            end
+            for i = 1, count do
+                remoteHashes[i] = net.readString()
+                remoteRelUrls[i] = net.readString()
+            end
+            remoteBundleRelUrl = net.readString()
+            remoteBundleDigest = net.readString()
+
+            neededIndices = {}
+            for i, path in ipairs(modules) do
+                if not (path == UI_MODULE_PATH and skipUI) then
+                    neededIndices[#neededIndices + 1] = i
+                end
+            end
+
+            beginResolvePipeline()
         end)
 
-        local function sendRequest()
-            if busy or started or not isValid(chip()) then return end
+        net.receive(streamRepName, function()
+            if started or streamBusy then return end
+            streamBusy = true
+            local ok = pcall(net.readStream, function(data)
+                streamBusy = false
+                if started or not isValid(chip()) then return end
+                if not data then
+                    for _, idx in ipairs(neededIndices) do
+                        local h = remoteHashes[idx]
+                        if validDigest(h) then clientModulePending[h] = nil end
+                    end
+                    return
+                end
+                local decoded, err = decodeDelta(data)
+                if not decoded then
+                    print("[MeshLoader] Invalid update stream (" .. tostring(err) .. "), falling back to local.")
+                    started = true
+                    clearTimersAndPending()
+                    return startLocal("")
+                end
+                for idx, src in pairs(decoded) do
+                    if validDigest(remoteHashes[idx]) and bit.sha256(src) == remoteHashes[idx] then
+                        cacheVerifiedModule(idx, src, true)
+                    end
+                end
+                if #getMissingIndices() == 0 then
+                    finishClientStart()
+                end
+            end)
+            if not ok then
+                streamBusy = false
+                for _, idx in ipairs(neededIndices) do
+                    local h = remoteHashes[idx]
+                    if validDigest(h) then clientModulePending[h] = nil end
+                end
+            end
+        end)
+
+        local function sendMetaRequest()
+            if started or metaReceived or not isValid(chip()) then return end
             pcall(function()
                 if net.getBytesLeft() < 64 then return end
                 net.start(reqName)
@@ -215,48 +729,121 @@ local function boot(config, localBundle)
             end)
         end
 
-        local stagger = 0.05 + ((isValid(chip()) and chip():entIndex() or 0) % 12) * 0.06
+        local stagger = 0.03 + (myChipId % 8) * 0.04
         timer.simple(stagger, function()
-            sendRequest()
-            if not started and isValid(chip()) then
-                timer.create(reqTimer, 2, 0, sendRequest)
+            sendMetaRequest()
+            if not started and not metaReceived and isValid(chip()) then
+                timer.create(reqTimer, 1.5, 0, sendMetaRequest)
             end
         end)
-        hook.add("removed", "meshloader_updater_cl_" .. (isValid(chip()) and chip():entIndex() or 0), function()
+
+        hook.add("removed", "meshloader_updater_cl_" .. myChipId, function()
             started = true
-            timer.remove(reqTimer)
+            clearTimersAndPending()
         end)
         return
     end
 
-    -- SERVER: fetch manifest, verify SHA-256, compile, and stream verified bundle to clients
-    local selected, package = false, nil
-    local lastSent = setmetatable({}, { __mode = "k" })
-    net.receive(reqName, function(_, ply)
+    -- SERVER: fetch manifest, verify SHA-256, compile core, notify waiting clients immediately, and serve delta streams on fallback
+    local selected = false
+    local package = nil
+    local activeRevision = LOCAL_REVISION
+    local activeModSources = nil
+    local activeModHashes = nil
+    local activeModRelUrls = nil
+    local activeBundleRelUrl = ""
+    local activeBundleDigest = ""
+
+    local waitingMeta = setmetatable({}, { __mode = "k" })
+    local lastMetaSent = setmetatable({}, { __mode = "k" })
+    local lastStreamSent = setmetatable({}, { __mode = "k" })
+
+    local function sendMetaToPlayer(ply)
         if not selected or not isValid(ply) then return end
-        if (lastSent[ply] or -10) + 3 > timer.curtime() then return end
-        if package and not net.canWriteStream() then return end
+        local now = timer.curtime()
+        if (lastMetaSent[ply] or -10) + 0.5 > now then return end
+        pcall(function()
+            if net.getBytesLeft() < 384 then return end
+            net.start(metaName)
+            local hasUpd = (package ~= nil and activeModHashes ~= nil)
+            net.writeBool(hasUpd)
+            if hasUpd then
+                net.writeUInt(activeRevision or 0, 32)
+                net.writeUInt(#modules, 8)
+                for i = 1, #modules do
+                    net.writeString(activeModHashes[i] or "")
+                    net.writeString((activeModRelUrls and activeModRelUrls[i]) or "")
+                end
+                net.writeString(activeBundleRelUrl or "")
+                net.writeString(activeBundleDigest or "")
+            end
+            net.send(ply)
+            lastMetaSent[ply] = now
+            waitingMeta[ply] = nil
+        end)
+    end
+
+    local function flushWaitingMeta()
+        local list = {}
+        for ply in pairs(waitingMeta) do
+            if isValid(ply) then list[#list + 1] = ply end
+        end
+        for i, ply in ipairs(list) do
+            if i <= 3 then
+                sendMetaToPlayer(ply)
+            else
+                timer.simple((i - 3) * 0.08, function()
+                    if isValid(chip()) and isValid(ply) then
+                        sendMetaToPlayer(ply)
+                    end
+                end)
+            end
+        end
+    end
+
+    net.receive(reqName, function(_, ply)
+        if not isValid(ply) then return end
+        if not selected then
+            waitingMeta[ply] = true
+            return
+        end
+        sendMetaToPlayer(ply)
+    end)
+
+    net.receive(streamReqName, function(_, ply)
+        if not selected or not activeModSources or not isValid(ply) then return end
+        local wantMask = net.readUInt(8)
+        if wantMask == 0 then return end
+        if (lastStreamSent[ply] or -10) + 1.0 > timer.curtime() then return end
+        if not net.canWriteStream() then return end
+        local delta = encodeDelta(activeModSources, wantMask)
+        if not delta then return end
         pcall(function()
             if net.getBytesLeft() < 64 then return end
-            net.start(repName)
-            net.writeBool(package ~= nil)
-            if package then net.writeStream(package, false) end
+            net.start(streamRepName)
+            net.writeStream(delta, false)
             net.send(ply)
-            lastSent[ply] = timer.curtime()
+            lastStreamSent[ply] = timer.curtime()
         end)
     end)
 
-    local timeoutName = "meshloader_core_timeout_" .. (isValid(chip()) and chip():entIndex() or 0)
-    hook.add("removed", "meshloader_updater_sv_" .. (isValid(chip()) and chip():entIndex() or 0), function()
+    local timeoutName = "meshloader_core_timeout_" .. myChipId
+    local waitIpcTimer = "meshloader_core_ipcwait_" .. myChipId
+    hook.add("removed", "meshloader_updater_sv_" .. myChipId, function()
         selected = true
+        updateInProgress = nil
         timer.remove(timeoutName)
+        timer.remove(waitIpcTimer)
     end)
 
     local function useLocal(reason, alwaysPrint)
         if selected then return end
         selected = true
+        updateInProgress = nil
         timer.remove(timeoutName)
+        timer.remove(waitIpcTimer)
         startLocal(reason, alwaysPrint)
+        flushWaitingMeta()
     end
 
     local function checkRemoteConfigVersion(remoteCfgVer)
@@ -269,7 +856,6 @@ local function boot(config, localBundle)
         end
     end
 
-    local base = (opt.baseURL or ""):gsub("/+$", "")
     if not base:match("^https://[^/]+") then
         return useLocal("Set CORE_UPDATE.baseURL to a release directory.")
     end
@@ -283,7 +869,7 @@ local function boot(config, localBundle)
         timer.create(timeoutName, 15, 1, function() useLocal("Timed out fetching " .. path .. ".") end)
         local function send()
             if selected or not isValid(chip()) then return end
-            if not http.canRequest() then return timer.simple(0.25, send) end
+            if not http.canRequest() then return timer.simple(0.2, send) end
             local ok, err = pcall(http.get, base .. "/" .. path, function(body, _, _, code)
                 if selected then return end
                 if code == 404 and onMissing then
@@ -307,39 +893,73 @@ local function boot(config, localBundle)
         send()
     end
 
-    local startDelay = 0.05 + (myChipId % 10) * 0.08
-    timer.simple(startDelay, function()
+    local function activateVerifiedSources(revNum, data, modSources, modHashes, modRelUrls, bundleRelUrl, bundleDigest, remoteCfgVer, detail)
+        -- Compile server core on next tick so SHA-256 + loadstring never share the same server tick
+        compileModules(modSources, true, function(compiled)
+            if selected or not isValid(chip()) then return end
+            selected = true
+            updateInProgress = nil
+            timer.remove(timeoutName)
+            package = data
+            activeRevision = revNum
+            activeModSources = modSources
+            activeModHashes = modHashes
+            activeModRelUrls = modRelUrls
+            activeBundleRelUrl = bundleRelUrl or ""
+            activeBundleDigest = bundleDigest or ""
+            sharedUpdateResult = {
+                time = timer.realtime(), base = base, schema = schema,
+                status = "downloaded", revision = revNum, package = data, remoteCfgVer = remoteCfgVer,
+                modSources = modSources, modHashes = modHashes, modRelUrls = modRelUrls,
+                bundleRelUrl = activeBundleRelUrl, bundleDigest = activeBundleDigest
+            }
+            start(compiled)
+            flushWaitingMeta()
+            printOnce("dl|" .. tostring(revNum) .. "|" .. schema,
+                "[MeshLoader] Running downloaded Core/UI r" .. tostring(revNum) .. " (schema v" .. schema .. "). " .. (detail or ""))
+        end, useLocal)
+    end
+
+    local function beginServerUpdateCheck(ipcWaitStart)
         if selected or not isValid(chip()) then return end
 
-        -- Reuse a sibling chip's recently verified update result (avoids duplicate HTTP requests & chat spam on multi-chip cars)
+        -- Reuse a sibling chip's recently verified (or currently in-flight!) update result
         if hook and hook.runRemote then
             local ok, replies = pcall(hook.runRemote, nil, "MeshLoader.UpdateResult", base, schema)
             if ok and type(replies) == "table" then
+                local sawPending = false
                 for _, reply in ipairs(replies) do
-                    local pStatus, pRev, pPkg, pCfgVer, pReason = reply[1], reply[2], reply[3], reply[4], reply[5]
+                    local pStatus = reply[1]
                     if pStatus == "local" then
+                        local pRev, _, pCfgVer, pReason = reply[2], reply[3], reply[4], reply[5]
                         checkRemoteConfigVersion(pCfgVer)
                         sharedUpdateResult = {
                             time = timer.realtime(), base = base, schema = schema,
                             status = "local", revision = pRev, package = nil, remoteCfgVer = pCfgVer, reason = pReason
                         }
                         return useLocal(pReason or "Core & UI up to date.")
-                    elseif pStatus == "downloaded" and type(pPkg) == "string" then
+                    elseif pStatus == "downloaded" and type(reply[3]) == "string" and type(reply[6]) == "table" then
+                        local pRev, pPkg, pCfgVer = reply[2], reply[3], reply[4]
+                        local pModSrcs, pModHashes, pModUrls, pBUrl, pBDigest = reply[6], reply[7], reply[8], reply[9], reply[10]
                         checkRemoteConfigVersion(pCfgVer)
-                        return compileBundle(pPkg, true, function(compiled)
-                            selected, package = true, pPkg
-                            sharedUpdateResult = {
-                                time = timer.realtime(), base = base, schema = schema,
-                                status = "downloaded", revision = pRev, package = pPkg, remoteCfgVer = pCfgVer
-                            }
-                            start(compiled)
-                            printOnce("dl|" .. tostring(pRev) .. "|" .. schema,
-                                "[MeshLoader] Running downloaded Core/UI r" .. tostring(pRev) .. " (schema v" .. schema .. ").")
-                        end, useLocal)
+                        return activateVerifiedSources(pRev, pPkg, pModSrcs, pModHashes, pModUrls, pBUrl, pBDigest, pCfgVer, "Reused sibling update.")
+                    elseif pStatus == "pending" then
+                        sawPending = true
+                    end
+                end
+                if sawPending then
+                    ipcWaitStart = ipcWaitStart or timer.realtime()
+                    if (timer.realtime() - ipcWaitStart) < 16 then
+                        timer.create(waitIpcTimer, 0.25, 1, function()
+                            beginServerUpdateCheck(ipcWaitStart)
+                        end)
+                        return
                     end
                 end
             end
         end
+
+        updateInProgress = { time = timer.realtime(), base = base, schema = schema }
 
         printOnce("check|" .. LOCAL_REVISION .. "|" .. schema .. "|" .. localConfigVer,
             "[MeshLoader] Local core r" .. LOCAL_REVISION .. " (schema v" .. schema .. ", config v" .. localConfigVer .. "). Checking for updates...")
@@ -380,63 +1000,127 @@ local function boot(config, localBundle)
             printOnce("avail|" .. revision .. "|" .. fmt,
                 "[MeshLoader] New Core/UI release r" .. revision .. " available. Downloading (" .. fmt .. ")...")
 
-            local function activate(data, detail)
+            local function activateBundleData(data, modSources, modHashes, modRelUrls, bundleRelUrl, detail)
                 if bit.sha256(data) ~= digest then
                     return useLocal("Release checksum mismatch.", true)
                 end
-                -- Server only needs mesh_loader_core.txt compiled; clients receive the full verified core+UI package.
-                compileBundle(data, true, function(compiled)
-                    selected, package = true, data
-                    sharedUpdateResult = {
-                        time = timer.realtime(), base = base, schema = schema,
-                        status = "downloaded", revision = revisionNumber, package = data, remoteCfgVer = remoteCfgVer
-                    }
-                    start(compiled)
-                    printOnce("dl|" .. revision .. "|" .. schema,
-                        "[MeshLoader] Running downloaded Core/UI r" .. revision .. " (schema v" .. schema .. "). " .. detail)
-                end, useLocal)
+                if not modSources then
+                    local extracted, err = extractBundleModules(data)
+                    if not extracted then return useLocal(err or "Invalid bundle.") end
+                    modSources = extracted
+                end
+                if not modHashes then
+                    -- Compute per-module SHA-256 across ticks to stay gentle on server CPU
+                    local computedHashes, hIdx = {}, 1
+                    local function hashNext()
+                        if selected or not isValid(chip()) then return end
+                        if hIdx > #modules then
+                            return activateVerifiedSources(revisionNumber, data, modSources, computedHashes, modRelUrls, bundleRelUrl, digest, remoteCfgVer, detail)
+                        end
+                        computedHashes[hIdx] = bit.sha256(modSources[hIdx])
+                        hIdx = hIdx + 1
+                        timer.simple(0, hashNext)
+                    end
+                    return timer.simple(0, hashNext)
+                end
+                activateVerifiedSources(revisionNumber, data, modSources, modHashes, modRelUrls, bundleRelUrl, digest, remoteCfgVer, detail)
             end
 
             local function fetchBundle()
-                fetch(revision .. "/core.bin", MAX_BYTES, function(data)
-                    activate(data, "Bundle loaded.")
+                local bRel = revision .. "/core.bin"
+                fetch(bRel, MAX_BYTES, function(data)
+                    activateBundleData(data, nil, nil, nil, bRel, "Bundle loaded.")
                 end)
             end
             if fmt == "bundle" then return fetchBundle() end
 
             local function fetchSources(hashes)
-                local records, total, downloaded = {}, 0, 0
-                local function fetchModule(i)
-                    local path = modules[i]
-                    if not path then
-                        return activate(table.concat(records), "Reused " .. (#modules - downloaded) .. " local file(s), downloaded " .. downloaded .. ".")
-                    end
-                    local function append(source)
-                        local record = tostring(#source) .. "\n" .. source
-                        total = total + #record
-                        if total > MAX_BYTES then return useLocal("Release exceeds size limit.") end
-                        records[i] = record
-                        timer.simple(0, function() fetchModule(i + 1) end)
-                    end
+                local modSources = {}
+                local modHashes = {}
+                local modRelUrls = {}
+                local records = {}
+                local total = 0
+                local downloaded = 0
+                local remaining = 0
+                local toDownload = {}
+
+                for i, path in ipairs(modules) do
                     local hash = hashes and hashes[i]
+                    local relUrl = hash and ("source/" .. hash .. ".txt") or (revision .. "/" .. path)
+                    modRelUrls[i] = relUrl
                     local localSource = hash and getScript(path)
                     if localSource then
                         localSource = localSource:gsub("\r\n", "\n")
                         if bit.sha256(localSource) == hash then
-                            return append(localSource)
+                            local record = tostring(#localSource) .. "\n" .. localSource
+                            total = total + #record
+                            if total > MAX_BYTES then return useLocal("Release exceeds size limit.") end
+                            modSources[i] = localSource
+                            modHashes[i] = hash
+                            records[i] = record
                         end
                     end
-                    local url = hash and ("source/" .. hash .. ".txt") or (revision .. "/" .. path)
-                    local missing = (not hashes and i == 1) and fetchBundle or nil
-                    fetch(url, MAX_BYTES - total, function(source)
-                        if hash and bit.sha256(source) ~= hash then
-                            return useLocal("Checksum mismatch for " .. path .. ".")
-                        end
-                        downloaded = downloaded + 1
-                        append(source)
-                    end, missing)
+                    if not modSources[i] then
+                        toDownload[#toDownload + 1] = { index = i, path = path, hash = hash, relUrl = relUrl }
+                    end
                 end
-                fetchModule(1)
+
+                local function finishSources()
+                    if selected then return end
+                    local fullData = table.concat(records)
+                    local detail = "Reused " .. (#modules - downloaded) .. " local file(s), downloaded " .. downloaded .. "."
+                    activateBundleData(fullData, modSources, hashes and modHashes or nil, modRelUrls, "", detail)
+                end
+
+                remaining = #toDownload
+                if remaining == 0 then
+                    return finishSources()
+                end
+
+                -- Download all changed modules in parallel
+                timer.create(timeoutName, 18, 1, function()
+                    useLocal("Timed out fetching update modules.")
+                end)
+                local fellBackToBundle = false
+                for _, item in ipairs(toDownload) do
+                    local function sendOne()
+                        if selected or fellBackToBundle or not isValid(chip()) then return end
+                        if not http.canRequest() then return timer.simple(0.2, sendOne) end
+                        local ok, err = pcall(http.get, base .. "/" .. item.relUrl, function(source, _, _, code)
+                            if selected or fellBackToBundle then return end
+                            if code == 404 and not hashes and item.index == 1 then
+                                fellBackToBundle = true
+                                timer.remove(timeoutName)
+                                return fetchBundle()
+                            end
+                            if code ~= 200 or type(source) ~= "string" or #source == 0 or #source > MAX_BYTES then
+                                return useLocal("Invalid response for " .. item.relUrl .. ".")
+                            end
+                            local normalized = source:gsub("\r\n", "\n")
+                            if item.hash and bit.sha256(normalized) ~= item.hash then
+                                return useLocal("Checksum mismatch for " .. item.path .. ".")
+                            end
+                            local record = tostring(#normalized) .. "\n" .. normalized
+                            total = total + #record
+                            if total > MAX_BYTES then return useLocal("Release exceeds size limit.") end
+                            modSources[item.index] = normalized
+                            if item.hash then modHashes[item.index] = item.hash end
+                            records[item.index] = record
+                            downloaded = downloaded + 1
+                            remaining = remaining - 1
+                            if remaining <= 0 then
+                                timer.remove(timeoutName)
+                                finishSources()
+                            end
+                        end, function(reason)
+                            if not fellBackToBundle then
+                                useLocal("Could not fetch " .. item.relUrl .. (reason and (". " .. tostring(reason)) or "."))
+                            end
+                        end)
+                        if not ok then useLocal(tostring(err)) end
+                    end
+                    sendOne()
+                end
             end
 
             fetch(revision .. "/sources.txt", #modules * 160, function(index)
@@ -455,6 +1139,11 @@ local function boot(config, localBundle)
                 fetchSources()
             end)
         end)
+    end
+
+    local startDelay = 0.02 + (myChipId % 6) * 0.04
+    timer.simple(startDelay, function()
+        beginServerUpdateCheck()
     end)
 end
 
