@@ -2520,12 +2520,6 @@ if CLIENT then
         holo:setRenderBounds(rbMin, rbMax)
         
         if v and v.FixAngles then
-            if forceReparent or holo:getParent() ~= targetParent then
-                if forceReparent then pcall(function() holo:setParent(nil) end) end
-                holo:setParent(targetParent)
-            end
-            holo:setPos(targetParent:localToWorld(finalPos))
-            
             local fixTargetName = v.AngleFixTarget or "Base"
             local fixTarget = (fixTargetName ~= "Base" and resolveParent(fixTargetName)) or base
             if not isValid(fixTarget) then fixTarget = chip() end
@@ -2535,8 +2529,18 @@ if CLIENT then
             local m = Matrix()
             m:setAngles(restingWorldAng)
             m:rotate(finalAng)
-            
-            holo:setAngles(m:getAngles())
+            local targetWorldPos = targetParent:localToWorld(finalPos)
+            local targetWorldAng = m:getAngles()
+
+            if forceReparent or holo:getParent() ~= fixTarget then
+                pcall(function() holo:setParent(nil) end)
+                holo:setPos(targetWorldPos)
+                holo:setAngles(targetWorldAng)
+                holo:setParent(fixTarget)
+            else
+                holo:setPos(targetWorldPos)
+                holo:setAngles(targetWorldAng)
+            end
             
             for _, e in ipairs(fixAnglesHolos) do
                 if e.holo == holo then
@@ -2545,12 +2549,17 @@ if CLIENT then
                 end
             end
         else
+            local targetWorldPos = targetParent:localToWorld(finalPos)
+            local targetWorldAng = targetParent:localToWorldAngles(finalAng)
             if forceReparent or holo:getParent() ~= targetParent then
-                if forceReparent then pcall(function() holo:setParent(nil) end) end
+                pcall(function() holo:setParent(nil) end)
+                holo:setPos(targetWorldPos)
+                holo:setAngles(targetWorldAng)
                 holo:setParent(targetParent)
+            else
+                holo:setPos(targetWorldPos)
+                holo:setAngles(targetWorldAng)
             end
-            holo:setPos(targetParent:localToWorld(finalPos))
-            holo:setAngles(targetParent:localToWorldAngles(finalAng))
         end
     end
     
@@ -2620,6 +2629,10 @@ if CLIENT then
         local parentName = net.readString()
         local ent = net.readEntity()
         local entIdx = net.readUInt(16)
+        local chipIdx = isValid(chip()) and chip():entIndex() or 0
+        if entIdx == chipIdx and networkedEntities[parentName] and networkedEntities[parentName].idx ~= chipIdx then
+            return
+        end
         networkedEntities[parentName] = { ent = ent, idx = entIdx }
         
         for i, holo in ipairs(spawnedHolograms) do
@@ -2628,6 +2641,51 @@ if CLIENT then
             end
         end
         refreshFixAnglesRefs()
+        if not isValid(ent) and entIdx and entIdx > 0 and clientState.ensureParentReconcileFn then
+            clientState.ensureParentReconcileFn()
+        end
+    end)
+
+    net.receive("sendAllMeshParents", function()
+        local bEnt = net.readEntity()
+        local bIdx = net.readUInt(16)
+        if bIdx and bIdx > 0 then
+            clientState.baseEntIdx = bIdx
+        elseif isValid(bEnt) then
+            clientState.baseEntIdx = bEnt:entIndex()
+        end
+        if not isValid(bEnt) and clientState.baseEntIdx and clientState.baseEntIdx > 0 then
+            local resolved = entity(clientState.baseEntIdx)
+            if isValid(resolved) then bEnt = resolved end
+        end
+        base = isValid(bEnt) and bEnt or chip()
+
+        local anyUnresolved = (base == chip() and clientState.baseEntIdx and isValid(chip()) and clientState.baseEntIdx ~= chip():entIndex())
+        local count = net.readUInt(8)
+        for i = 1, count do
+            local pName = net.readString()
+            local pEnt = net.readEntity()
+            local pIdx = net.readUInt(16)
+            if not isValid(pEnt) and pIdx and pIdx > 0 then
+                local resolved = entity(pIdx)
+                if isValid(resolved) then pEnt = resolved end
+            end
+            networkedEntities[pName] = { ent = pEnt, idx = pIdx }
+            if not isValid(pEnt) and pIdx and pIdx > 0 then
+                anyUnresolved = true
+            end
+        end
+
+        for i, holo in ipairs(spawnedHolograms) do
+            if isValid(holo) then
+                updateHoloTransforms(holo)
+            end
+        end
+        refreshFixAnglesRefs()
+
+        if anyUnresolved and clientState.ensureParentReconcileFn then
+            clientState.ensureParentReconcileFn()
+        end
     end)
     activeWireSwaps = activeWireSwaps or {}
     
@@ -3275,6 +3333,8 @@ if CLIENT then
             end)
         end
 
+        local lastParentRetryTime = 0
+        local parentRetryCount = 0
         local function ensureParentReconcileTimer()
             if parentReconcileStarted then return end
             if #spawnedHoloRecords == 0 and #parentedHolograms == 0 and #fixAnglesHolos == 0 and not needsBaseReconcile() then return end
@@ -3302,21 +3362,40 @@ if CLIENT then
                     refreshFixAnglesRefs()
                 end
                 
-                -- Check ALL spawned holograms (including base-parented body holos) for detached parents or engine invalidation
+                -- Check ALL spawned holograms for detached parents, missing parent mappings, or engine invalidation
                 local needsRecovery = false
+                local missingParentMapping = false
+                local chipIdx = isValid(chip()) and chip():entIndex() or 0
                 for i = 1, #spawnedHoloRecords do
                     local rec = spawnedHoloRecords[i]
                     if rec and rec.cfg then
+                        if rec.parentName then
+                            local entry = networkedEntities[rec.parentName]
+                            if not entry or (not isValid(entry.ent) and (not entry.idx or entry.idx == 0 or entry.idx == chipIdx)) then
+                                missingParentMapping = true
+                            end
+                        end
                         if not isValid(rec.holo) then
                             needsRecovery = true
-                            break
                         elseif not rec.cfg.FixAngles then
                             local expectedParent = resolveParent(rec.parentName) or base
                             if isValid(expectedParent) and rec.holo:getParent() ~= expectedParent then
                                 needsRecovery = true
-                                break
                             end
                         end
+                    end
+                end
+                if missingParentMapping and parentRetryCount < 12 then
+                    local nowT = timer.realtime()
+                    if (nowT - lastParentRetryTime) >= 3.0 then
+                        lastParentRetryTime = nowT
+                        parentRetryCount = parentRetryCount + 1
+                        pcall(function()
+                            if net.getBytesLeft() >= 64 then
+                                net.start("requestParents")
+                                net.send()
+                            end
+                        end)
                     end
                 end
                 if needsRecovery then
@@ -3336,8 +3415,12 @@ if CLIENT then
         local function finishSpawning(suffix)
             progressData.spawning = false
             setName(namePrefix .. statsTag .. (suffix or " - Complete"))
-            net.start("requestBase")
-            net.send()
+            pcall(function()
+                if net.getBytesLeft() >= 64 then
+                    net.start("requestBase")
+                    net.send()
+                end
+            end)
             ensureParentReconcileTimer()
             ensureStutterWatchdog()
             clientState.releaseLoadSlot(false)
@@ -6508,8 +6591,12 @@ if CLIENT then
         sanitizeMeshURLs(config.meshes)
         
         -- Request base now that we are initialized
-        net.start("requestBase")
-        net.send()
+        pcall(function()
+            if net.getBytesLeft() >= 64 then
+                net.start("requestBase")
+                net.send()
+            end
+        end)
         
         checkVersionOnSpawn(config)
 
@@ -7875,7 +7962,7 @@ else -- SERVER
                         sent = sent + 1
                     else
                         local errMsg = (type(err) == "table" and err.message) and tostring(err.message) or tostring(err or "")
-                        if errMsg:lower():find("burst", 1, true) and job.retries < 25 then
+                        if errMsg:lower():find("burst", 1, true) and job.retries < 60 then
                             job.retries = job.retries + 1
                             break
                         else
@@ -8697,35 +8784,58 @@ else -- SERVER
         end
     end)
 
-    net.receive("requestBase", function(_, ply)
-        if not isValid(ply) then return end
-        local currentBase = wire.ports.Base
-        if not isValid(currentBase) then currentBase = chip() end
+    local pendingAllParentsBroadcast = false
+    local function sendAllMeshParents(targetPly)
+        if not isValid(chip()) then return end
+        if targetPly == nil then
+            if pendingAllParentsBroadcast then return end
+            pendingAllParentsBroadcast = true
+        end
         enqueueServerNet(function()
-            if not isValid(ply) then return end
-            local b = isValid(currentBase) and currentBase or chip()
+            if targetPly == nil then
+                pendingAllParentsBroadcast = false
+            elseif not isValid(targetPly) then
+                return
+            end
+            local b = wire.ports.Base
+            if not isValid(b) then b = chip() end
             if not isValid(b) then return end
-            net.start("sendBase")
+
+            local validParents = {}
+            for _, parentName in ipairs(trackedParentEntities) do
+                local pEnt = wire.ports[parentName]
+                if isValid(pEnt) then
+                    validParents[#validParents + 1] = { name = parentName, ent = pEnt }
+                end
+            end
+
+            net.start("sendAllMeshParents")
             net.writeEntity(b)
             net.writeUInt(b:entIndex(), 16)
-            net.send(ply)
-        end)
-        
-        for _, parentName in ipairs(trackedParentEntities) do
-            local parentEnt = wire.ports[parentName]
-            if isValid(parentEnt) then
-                local pNameCopy = parentName
-                local pEntCopy = parentEnt
-                enqueueServerNet(function()
-                    if not isValid(ply) or not isValid(pEntCopy) then return end
-                    net.start("sendMeshParent")
-                    net.writeString(pNameCopy)
-                    net.writeEntity(pEntCopy)
-                    net.writeUInt(pEntCopy:entIndex(), 16)
-                    net.send(ply)
-                end)
+            local count = math.min(#validParents, 255)
+            net.writeUInt(count, 8)
+            for i = 1, count do
+                local item = validParents[i]
+                net.writeString(item.name)
+                net.writeEntity(item.ent)
+                net.writeUInt(item.ent:entIndex(), 16)
             end
-        end
+            if targetPly then
+                net.send(targetPly)
+            else
+                net.send(find.allPlayers())
+            end
+        end)
+    end
+
+    net.receive("requestParents", function(_, ply)
+        if not isValid(ply) then return end
+        sendAllMeshParents(ply)
+    end)
+
+    net.receive("requestBase", function(_, ply)
+        if not isValid(ply) then return end
+        sendAllMeshParents(ply)
 
         if ply == owner() then
             sendVehicleConstrainedEntities(ply)
@@ -8914,35 +9024,20 @@ else -- SERVER
                 lastChips = currentChips
                 lastChipsCount = 0
             end
-            local baseToSend = isValid(currentBase) and currentBase or chip()
-            enqueueServerNet(function()
-                local b = isValid(baseToSend) and baseToSend or chip()
-                if not isValid(b) then return end
-                net.start("sendBase")
-                net.writeEntity(b)
-                net.writeUInt(b:entIndex(), 16)
-                net.send(find.allPlayers())
-            end)
             needSendConstrained = true
+            sendAllMeshParents(nil)
         end
         
+        local anyParentChanged = false
         for _, parentName in ipairs(trackedParentEntities) do
             local currentEnt = wire.ports[parentName]
             if currentEnt ~= lastParentEntities[parentName] then
                 lastParentEntities[parentName] = currentEnt
-                
-                local pNameCopy = parentName
-                local entToSend = isValid(currentEnt) and currentEnt or chip()
-                enqueueServerNet(function()
-                    local e = isValid(entToSend) and entToSend or chip()
-                    if not isValid(e) then return end
-                    net.start("sendMeshParent")
-                    net.writeString(pNameCopy)
-                    net.writeEntity(e)
-                    net.writeUInt(e:entIndex(), 16)
-                    net.send(find.allPlayers())
-                end)
+                anyParentChanged = true
             end
+        end
+        if anyParentChanged then
+            sendAllMeshParents(nil)
         end
 
         if needSendConstrained then
