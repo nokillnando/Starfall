@@ -1,4 +1,5 @@
 --@shared
+--@owneronly
 --@name Starfall Mesh Loader UI Module
 --@author [C17] Red Fox
 

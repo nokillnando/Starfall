@@ -1257,7 +1257,7 @@ if CLIENT then
                 return
             end
             local texIdle = (texQueue.head > texQueue.tail) and (#downloadQueue == 0)
-            local timedOut = (timer.realtime() - waitStart) >= 5.0
+            local timedOut = (timer.realtime() - waitStart) >= 2.0
             if texIdle or timedOut then
                 finishRelease()
             else
@@ -1490,17 +1490,26 @@ if CLIENT then
         end)
     end
 
-    local function hasCpuBudget(usedFrac, avgFrac, totalFrac)
+    local function hasCpuBudget(usedFrac, avgFrac, totalFrac, allowBurstFloor)
         local c = chip()
         if not isValid(c) then return false end
         local qMax = c:getQuotaMax()
         if not qMax or qMax <= 0 then return true end
         local uFrac = usedFrac or 0.25
         local aFrac = avgFrac or uFrac
-        local tFrac = totalFrac or 0.70
-        if c:getQuotaUsed() >= qMax * uFrac then return false end
+        local tFrac = totalFrac or 0.75
+        local qUsed = c:getQuotaUsed()
+        local qTotalUsed = quotaTotalUsed and quotaTotalUsed() or 0
+        if allowBurstFloor then
+            -- Starvation-proof floor: even when other chips push moving-average high on a busy server,
+            -- guarantee forward progress whenever THIS tick still has safe immediate headroom
+            if qUsed < qMax * math.max(uFrac, 0.50) and qTotalUsed < qMax * 0.88 then
+                return true
+            end
+        end
+        if qUsed >= qMax * uFrac then return false end
         if c:getQuotaAverage() >= qMax * aFrac then return false end
-        if quotaTotalUsed and quotaTotalUsed() >= qMax * tFrac then return false end
+        if qTotalUsed >= qMax * tFrac then return false end
         if quotaTotalAverage and quotaTotalAverage() >= qMax * tFrac then return false end
         return true
     end
@@ -1698,19 +1707,17 @@ if CLIENT then
                 local ran = 0
                 while texQueue.head <= texQueue.tail do
                     local task = texQueue.queue[texQueue.head]
+                    local waited = task and task.enqueuedAt and (now - task.enqueuedAt) or 0
                     if task and task.heavy then
-                        -- Never run heavy PNG/JPG decodes concurrently with OBJ building, and enforce cooldown + low CPU avg
-                        if isBuilding or heavyCount >= 1 or now < texQueue.nextHeavyTime or not hasCpuBudget(0.08, 0.14, 0.45) then
+                        -- Never run heavy PNG/JPG decodes concurrently with OBJ building, and enforce short cooldown
+                        if isBuilding or heavyCount >= 1 or now < texQueue.nextHeavyTime or not hasCpuBudget(0.28, 0.40, 0.82, waited > 0.6) then
                             break
                         end
                         heavyCount = heavyCount + 1
-                        texQueue.nextHeavyTime = now + 0.25
+                        texQueue.nextHeavyTime = now + 0.08
                     else
-                        -- Leave generous headroom for Source Engine texture upload/bind (safeSetTexture) on slower CPUs
                         if heavyCount >= 1 or now < (texQueue.nextLightTime or 0) then break end
-                        local waited = task and task.enqueuedAt and (now - task.enqueuedAt) or 0
-                        local okBudget = (waited > 1.5) and hasCpuBudget(0.14, 0.30, 0.70) or hasCpuBudget(0.10, 0.18, 0.52)
-                        if not okBudget then break end
+                        if not hasCpuBudget(0.35, 0.50, 0.86, waited > 0.4) then break end
                     end
                     texQueue.queue[texQueue.head] = nil
                     texQueue.head = texQueue.head + 1
@@ -1719,16 +1726,10 @@ if CLIENT then
                         clientState.touchLoadHeartbeat()
                     end
                     ran = ran + 1
-                    -- Max 1 texture decode/bind per tick so Source texture uploads never stack into a CPU quota spike
                     if task and task.heavy then
-                        texQueue.nextLightTime = now + 0.05
+                        texQueue.nextLightTime = now + 0.02
                         break
-                    elseif ran >= 1 then
-                        local c = chip()
-                        local qMax = isValid(c) and c:getQuotaMax() or 0
-                        if qMax > 0 and (c:getQuotaUsed() >= qMax * 0.12 or (quotaTotalUsed and quotaTotalUsed() >= qMax * 0.45)) then
-                            texQueue.nextLightTime = now + 0.04
-                        end
+                    elseif ran >= 4 then
                         break
                     end
                 end
@@ -3342,6 +3343,7 @@ if CLIENT then
             clientState.releaseLoadSlot(false)
         end
 
+        local lastSpawnStepTime = timer.curtime()
         local function spawnNextMesh()
             if not isValid(chip()) then return end
             if #spawnQueue == 0 then
@@ -3350,11 +3352,14 @@ if CLIENT then
                 return
             end
 
-            -- Defer spawn if CPU quota is tight (prevents timer.lua CPU usage exceeded on multi-chip cars)
-            if not hasCpuBudget(0.30, 0.45, 0.80) then
-                timer.simple(math.max(meshSpawnDelay, 0.1), spawnNextMesh)
+            -- Defer spawn only if CPU quota is very tight, with starvation-proof floor so bloated servers never stall
+            local nowSpawn = timer.curtime()
+            local spawnStarved = (nowSpawn - lastSpawnStepTime) >= 0.25
+            if not hasCpuBudget(0.45, 0.55, 0.88, spawnStarved) then
+                timer.simple(math.max(meshSpawnDelay, 0.05), spawnNextMesh)
                 return
             end
+            lastSpawnStepTime = nowSpawn
 
             local item = table.remove(spawnQueue, 1)
             local v = item.mesh
@@ -3885,7 +3890,7 @@ if CLIENT then
             end
 
             linesChecked = linesChecked + 1
-            if linesChecked % 512 == 0 and not hasCpuBudget(0.12, 0.18, 0.78) then
+            if linesChecked % 2048 == 0 and not hasCpuBudget(0.40, 0.55, 0.86, true) then
                 coroutine.yield(false)
             end
             if not nl then break end
@@ -3902,13 +3907,34 @@ if CLIENT then
         local minY, maxY = math.huge, -math.huge
         local minZ, maxZ = math.huge, -math.huge
         local vFound = false
+        -- On large OBJs (>350KB), sample vertices with a stride for bounds so we don't parse 50,000+ floats in Lua
+        local boundsStride = dataLen > 350000 and math.max(1, math.floor(dataLen / 180000)) or 1
+        local vertIdx = 0
 
-        local vertexLines = {}
+        local vertexBlocks = {}
+        local vRunStart, vRunEnd = nil, nil
+        local function flushVRun()
+            if vRunStart then
+                vertexBlocks[#vertexBlocks + 1] = rawData:sub(vRunStart, vRunEnd)
+                vRunStart, vRunEnd = nil, nil
+            end
+        end
+
         local matOrder = {}
         local matNameToIdx = {}
-        local matFaceLines = {}
+        -- Per-material list of { startPos, endPos, tris } contiguous face-line blocks (avoids 100k+ per-line strings!)
+        local matFaceBlocks = {}
         local hasNegativeIndex = false
         local currentMatIdx = nil
+        local fRunMat, fRunStart, fRunEnd, fRunTris = nil, nil, nil, 0
+
+        local function flushFRun()
+            if fRunMat and fRunStart then
+                local blocks = matFaceBlocks[fRunMat]
+                blocks[#blocks + 1] = { s = fRunStart, e = fRunEnd, t = fRunTris }
+                fRunMat, fRunStart, fRunEnd, fRunTris = nil, nil, nil, 0
+            end
+        end
 
         local function getOrCreateMatIdx(matName)
             local idx = matNameToIdx[matName]
@@ -3916,7 +3942,7 @@ if CLIENT then
                 idx = #matOrder + 1
                 matOrder[idx] = matName
                 matNameToIdx[matName] = idx
-                matFaceLines[idx] = {}
+                matFaceBlocks[idx] = {}
             end
             return idx
         end
@@ -3929,93 +3955,15 @@ if CLIENT then
             return tonumber(str:sub(s, p - 1)), p
         end
 
-        local lineStart = 1
-        local linesChecked = 0
-        while lineStart <= dataLen do
-            local nl = string.find(rawData, "\n", lineStart, true)
-            local lineEnd = nl and (nl - 1) or dataLen
-            if lineEnd >= lineStart and rawData:byte(lineEnd) == 13 then
-                lineEnd = lineEnd - 1
-            end
-
-            local p = lineStart
-            while p <= lineEnd and (rawData:byte(p) == 32 or rawData:byte(p) == 9) do
-                p = p + 1
-            end
-
-            if p <= lineEnd then
-                local b1 = rawData:byte(p)
-                if b1 == 118 and p < lineEnd then -- 'v', 'vt', 'vn', 'vp'
-                    local b2 = rawData:byte(p + 1)
-                    if b2 == 32 or b2 == 9 then
-                        vertexLines[#vertexLines + 1] = rawData:sub(p, lineEnd)
-                        local x, p1 = parseNextFloat(rawData, p + 2, lineEnd)
-                        local y, p2, z
-                        if x then
-                            y, p2 = parseNextFloat(rawData, p1, lineEnd)
-                            if y then z = parseNextFloat(rawData, p2, lineEnd) end
-                        end
-                        if x and y and z then
-                            if x < minX then minX = x end
-                            if x > maxX then maxX = x end
-                            if y < minY then minY = y end
-                            if y > maxY then maxY = y end
-                            if z < minZ then minZ = z end
-                            if z > maxZ then maxZ = z end
-                            vFound = true
-                        end
-                    elseif (b2 == 116 or b2 == 110 or b2 == 112) and (p + 2) <= lineEnd then
-                        local b3 = rawData:byte(p + 2)
-                        if b3 == 32 or b3 == 9 then
-                            vertexLines[#vertexLines + 1] = rawData:sub(p, lineEnd)
-                        end
-                    end
-                elseif b1 == 117 and (p + 5) <= lineEnd and rawData:sub(p, p + 5) == "usemtl" then
-                    if (p + 5) == lineEnd or rawData:byte(p + 6) == 32 or rawData:byte(p + 6) == 9 then
-                        local mName = (p + 6 <= lineEnd) and MtlHelper.trim(rawData:sub(p + 7, lineEnd)) or ""
-                        if mName == "" then mName = "default" end
-                        currentMatIdx = getOrCreateMatIdx(mName)
-                    end
-                elseif b1 == 102 and p < lineEnd then -- 'f'
-                    local b2 = rawData:byte(p + 1)
-                    if b2 == 32 or b2 == 9 then
-                        if not currentMatIdx then
-                            currentMatIdx = getOrCreateMatIdx("default")
-                        end
-                        local fLine = rawData:sub(p, lineEnd)
-                        if not hasNegativeIndex and string.find(fLine, "-", 1, true) then
-                            hasNegativeIndex = true
-                        end
-                        local faces = matFaceLines[currentMatIdx]
-                        faces[#faces + 1] = fLine
-                    end
-                end
-            end
-
-            linesChecked = linesChecked + 1
-            if linesChecked % 512 == 0 and not hasCpuBudget(0.12, 0.18, 0.78) then
-                coroutine.yield(false)
-            end
-            if not nl then break end
-            lineStart = nl + 1
-        end
-
-        local bounds = nil
-        if vFound then
-            bounds = {
-                min = Vector(minX, minY, minZ),
-                max = Vector(maxX, maxY, maxZ),
-                center = Vector((minX + maxX) * 0.5, (minY + maxY) * 0.5, (minZ + maxZ) * 0.5)
-            }
-        end
-
-        local function countFaceTris(fLine)
+        local function countFaceTrisRange(sPos, ePos)
             local tokens = 0
-            local fp = 3
-            local fLen = #fLine
+            local fp = sPos
             local inTok = false
-            while fp <= fLen do
-                if fLine:byte(fp) > 32 then
+            local neg = false
+            while fp <= ePos do
+                local b = rawData:byte(fp)
+                if b > 32 then
+                    if b == 45 then neg = true end -- '-'
                     if not inTok then
                         tokens = tokens + 1
                         inTok = true
@@ -4025,41 +3973,151 @@ if CLIENT then
                 end
                 fp = fp + 1
             end
-            return tokens >= 3 and (tokens - 2) or 0
+            return tokens >= 3 and (tokens - 2) or 0, neg
+        end
+
+        local lineStart = 1
+        local linesChecked = 0
+        while lineStart <= dataLen do
+            local nl = string.find(rawData, "\n", lineStart, true)
+            local lineEnd = nl and (nl - 1) or dataLen
+            local rawLineEnd = lineEnd
+            if lineEnd >= lineStart and rawData:byte(lineEnd) == 13 then
+                lineEnd = lineEnd - 1
+            end
+
+            local p = lineStart
+            while p <= lineEnd and (rawData:byte(p) == 32 or rawData:byte(p) == 9) do
+                p = p + 1
+            end
+
+            local handledV = false
+            local handledF = false
+            if p <= lineEnd then
+                local b1 = rawData:byte(p)
+                if b1 == 118 and p < lineEnd then -- 'v', 'vt', 'vn', 'vp'
+                    local b2 = rawData:byte(p + 1)
+                    if b2 == 32 or b2 == 9 then
+                        handledV = true
+                        flushFRun()
+                        if not vRunStart then vRunStart = lineStart end
+                        vRunEnd = rawLineEnd
+                        vertIdx = vertIdx + 1
+                        if boundsStride == 1 or (vertIdx % boundsStride) == 1 then
+                            local x, p1 = parseNextFloat(rawData, p + 2, lineEnd)
+                            local y, p2, z
+                            if x then
+                                y, p2 = parseNextFloat(rawData, p1, lineEnd)
+                                if y then z = parseNextFloat(rawData, p2, lineEnd) end
+                            end
+                            if x and y and z then
+                                if x < minX then minX = x end
+                                if x > maxX then maxX = x end
+                                if y < minY then minY = y end
+                                if y > maxY then maxY = y end
+                                if z < minZ then minZ = z end
+                                if z > maxZ then maxZ = z end
+                                vFound = true
+                            end
+                        end
+                    elseif (b2 == 116 or b2 == 110 or b2 == 112) and (p + 2) <= lineEnd then
+                        local b3 = rawData:byte(p + 2)
+                        if b3 == 32 or b3 == 9 then
+                            handledV = true
+                            flushFRun()
+                            if not vRunStart then vRunStart = lineStart end
+                            vRunEnd = rawLineEnd
+                        end
+                    end
+                elseif b1 == 117 and (p + 5) <= lineEnd and rawData:sub(p, p + 5) == "usemtl" then
+                    if (p + 5) == lineEnd or rawData:byte(p + 6) == 32 or rawData:byte(p + 6) == 9 then
+                        flushVRun()
+                        flushFRun()
+                        local mName = (p + 6 <= lineEnd) and MtlHelper.trim(rawData:sub(p + 7, lineEnd)) or ""
+                        if mName == "" then mName = "default" end
+                        currentMatIdx = getOrCreateMatIdx(mName)
+                    end
+                elseif b1 == 102 and p < lineEnd then -- 'f'
+                    local b2 = rawData:byte(p + 1)
+                    if b2 == 32 or b2 == 9 then
+                        handledF = true
+                        flushVRun()
+                        if not currentMatIdx then
+                            currentMatIdx = getOrCreateMatIdx("default")
+                        end
+                        local fTris, hasNeg = countFaceTrisRange(p + 2, lineEnd)
+                        if hasNeg then hasNegativeIndex = true end
+                        -- Keep each contiguous block <= maxTris so chunking is O(blocks) instead of O(faces)!
+                        if fRunMat ~= currentMatIdx or (fRunTris > 0 and (fRunTris + fTris) > maxTris) then
+                            flushFRun()
+                            fRunMat = currentMatIdx
+                            fRunStart = lineStart
+                            fRunTris = 0
+                        end
+                        fRunEnd = rawLineEnd
+                        fRunTris = fRunTris + fTris
+                    end
+                end
+            end
+
+            if not handledV then flushVRun() end
+            if not handledF then flushFRun() end
+
+            linesChecked = linesChecked + 1
+            if linesChecked % 2048 == 0 and not hasCpuBudget(0.40, 0.55, 0.86, true) then
+                coroutine.yield(false)
+            end
+            if not nl then break end
+            lineStart = nl + 1
+        end
+        flushVRun()
+        flushFRun()
+
+        local bounds = nil
+        if vFound then
+            if boundsStride > 1 then
+                local padX = math.max(2, (maxX - minX) * 0.05)
+                local padY = math.max(2, (maxY - minY) * 0.05)
+                local padZ = math.max(2, (maxZ - minZ) * 0.05)
+                minX, maxX = minX - padX, maxX + padX
+                minY, maxY = minY - padY, maxY + padY
+                minZ, maxZ = minZ - padZ, maxZ + padZ
+            end
+            bounds = {
+                min = Vector(minX, minY, minZ),
+                max = Vector(maxX, maxY, maxZ),
+                center = Vector((minX + maxX) * 0.5, (minY + maxY) * 0.5, (minZ + maxZ) * 0.5)
+            }
         end
 
         local groupKeyToMatIdx = {}
         local outLines = {}
 
         if not hasNegativeIndex then
-            -- Fast path: emit global v/vt/vn pool, then group ALL faces of each material together (chunked at 9,000 tris)
-            if #vertexLines > 0 then
-                outLines[#outLines + 1] = table.concat(vertexLines, "\n")
+            -- Fast path: emit contiguous v/vt/vn blocks + contiguous material face blocks (10x-50x fewer allocations!)
+            for bi = 1, #vertexBlocks do
+                outLines[#outLines + 1] = vertexBlocks[bi]
             end
             for matIdx = 1, #matOrder do
-                local faces = matFaceLines[matIdx]
-                if faces and #faces > 0 then
+                local blocks = matFaceBlocks[matIdx]
+                if blocks and #blocks > 0 then
                     local chunkNum = 1
                     local chunkTris = 0
                     local gKey = "__ml_m" .. matIdx .. "_" .. chunkNum
                     groupKeyToMatIdx[gKey] = matIdx
                     outLines[#outLines + 1] = "g " .. gKey
 
-                    for fi = 1, #faces do
-                        local fLine = faces[fi]
-                        local fTris = countFaceTris(fLine)
-                        if chunkTris > 0 and (chunkTris + fTris) > maxTris then
+                    for bi = 1, #blocks do
+                        local blk = blocks[bi]
+                        if chunkTris > 0 and (chunkTris + blk.t) > maxTris then
                             chunkNum = chunkNum + 1
                             chunkTris = 0
                             gKey = "__ml_m" .. matIdx .. "_" .. chunkNum
                             groupKeyToMatIdx[gKey] = matIdx
                             outLines[#outLines + 1] = "g " .. gKey
                         end
-                        outLines[#outLines + 1] = fLine
-                        chunkTris = chunkTris + fTris
-                        if fi % 512 == 0 and not hasCpuBudget(0.12, 0.18, 0.78) then
-                            coroutine.yield(false)
-                        end
+                        outLines[#outLines + 1] = rawData:sub(blk.s, blk.e)
+                        chunkTris = chunkTris + blk.t
                     end
                 end
             end
@@ -4103,7 +4161,7 @@ if CLIENT then
                             groupKeyToMatIdx[gKey] = activeMat
                             outLines[#outLines + 1] = "g " .. gKey
                         end
-                        local fTris = countFaceTris(fLine)
+                        local fTris = countFaceTrisRange(p + 2, le)
                         if activeChunkTris > 0 and (activeChunkTris + fTris) > maxTris then
                             runCounter[activeMat] = (runCounter[activeMat] or 0) + 1
                             activeChunkTris = 0
@@ -4118,7 +4176,7 @@ if CLIENT then
                     end
                 end
                 lc = lc + 1
-                if lc % 512 == 0 and not hasCpuBudget(0.12, 0.18, 0.78) then
+                if lc % 2048 == 0 and not hasCpuBudget(0.40, 0.55, 0.86, true) then
                     coroutine.yield(false)
                 end
                 if not nl then break end
@@ -5298,6 +5356,7 @@ if CLIENT then
                         end
 
                         local scanPos = 1
+                        local sampleJump = dataLen > 350000 and math.floor(dataLen / 600) or 0
                         if dataLen >= 2 and rawData:byte(1) == 118 and rawData:byte(2) == 32 then
                             local nl = scanVertexLine(3)
                             scanPos = nl or (dataLen + 1)
@@ -5307,14 +5366,22 @@ if CLIENT then
                             if not found then break end
                             local nl = scanVertexLine(found + 3)
                             scannedVerts = scannedVerts + 1
-                            if scannedVerts % 128 == 0 and not hasCpuBudget(0.12, 0.18, 0.78) then
+                            if scannedVerts % 1024 == 0 and not hasCpuBudget(0.40, 0.55, 0.86, true) then
                                 coroutine.yield(false)
                             end
                             if not nl then break end
-                            scanPos = nl
+                            scanPos = sampleJump > 0 and math.max(nl, found + sampleJump) or nl
                         end
 
                         if vFound then
+                            if sampleJump > 0 then
+                                local padX = math.max(2, (maxX - minX) * 0.05)
+                                local padY = math.max(2, (maxY - minY) * 0.05)
+                                local padZ = math.max(2, (maxZ - minZ) * 0.05)
+                                minX, maxX = minX - padX, maxX + padX
+                                minY, maxY = minY - padY, maxY + padY
+                                minZ, maxZ = minZ - padZ, maxZ + padZ
+                            end
                             v.meshBounds = {
                                 min = Vector(minX, minY, minZ),
                                 max = Vector(maxX, maxY, maxZ),
@@ -5322,100 +5389,70 @@ if CLIENT then
                             }
                         end
 
-                        -- Optional zero-regex OBJ group merger: combines multiple o/g/usemtl groups inside one entry
-                        -- into a single mesh/hologram when under Source's single-IMesh vertex cap (~9,000 tris safety limit)
+                        -- Fast C-speed OBJ group merger: uses string.find jumps directly to o/g/usemtl headers instead of walking every line!
                         local parseData = rawData
                         local didMerge = false
-                        if shouldMergeGroups then
-                            local chunks = {}
-                            local chunkStart = 1
-                            local lineStart = 1
-                            local groupHeaders = 0
-                            local estTris = 0
-                            local linesChecked = 0
-                            local tooLarge = false
-
-                            while lineStart <= dataLen do
-                                local nl = string.find(rawData, "\n", lineStart, true)
-                                local lineEnd = nl and (nl - 1) or dataLen
-                                local p = lineStart
-                                while p <= lineEnd do
-                                    local b = rawData:byte(p)
-                                    if b ~= 32 and b ~= 9 then break end
-                                    p = p + 1
+                        if shouldMergeGroups and dataLen <= 3000000 then
+                            local headerStarts = {}
+                            local function collectHeaderTag(needle)
+                                local pos = 1
+                                while pos <= dataLen do
+                                    local f = string.find(rawData, needle, pos, true)
+                                    if not f then break end
+                                    headerStarts[#headerStarts + 1] = f + 1
+                                    pos = f + #needle
                                 end
-                                if p <= lineEnd then
-                                    local b1 = rawData:byte(p)
-                                    local isGroupSplit = false
-                                    if b1 == 111 or b1 == 103 then -- 'o' or 'g'
-                                        if p == lineEnd then
-                                            isGroupSplit = true
-                                        else
-                                            local b2 = rawData:byte(p + 1)
-                                            if b2 == 32 or b2 == 9 or b2 == 13 then
-                                                isGroupSplit = true
-                                            end
-                                        end
-                                    elseif b1 == 117 and (p + 5) <= lineEnd and rawData:sub(p, p + 5) == "usemtl" then
-                                        if (p + 5) == lineEnd then
-                                            isGroupSplit = true
-                                        else
-                                            local b7 = rawData:byte(p + 6)
-                                            if b7 == 32 or b7 == 9 or b7 == 13 then
-                                                isGroupSplit = true
-                                            end
-                                        end
-                                    elseif b1 == 102 and p < lineEnd then -- 'f'
-                                        local b2 = rawData:byte(p + 1)
-                                        if b2 == 32 or b2 == 9 then
-                                            local tokens = 0
-                                            local fp = p + 2
-                                            local inTok = false
-                                            while fp <= lineEnd do
-                                                local fb = rawData:byte(fp)
-                                                if fb > 32 then
-                                                    if not inTok then
-                                                        tokens = tokens + 1
-                                                        inTok = true
-                                                    end
-                                                else
-                                                    inTok = false
-                                                end
-                                                fp = fp + 1
-                                            end
-                                            if tokens >= 3 then
-                                                estTris = estTris + (tokens - 2)
-                                                if estTris > 20000 then
-                                                    tooLarge = true
-                                                    break
-                                                end
-                                            end
-                                        end
-                                    end
-
-                                    if isGroupSplit then
-                                        groupHeaders = groupHeaders + 1
-                                        if lineStart > chunkStart then
-                                            chunks[#chunks + 1] = rawData:sub(chunkStart, lineStart - 1)
-                                        end
-                                        chunkStart = nl and (nl + 1) or (dataLen + 1)
-                                    end
-                                end
-
-                                linesChecked = linesChecked + 1
-                                if linesChecked % 512 == 0 and not hasCpuBudget(0.12, 0.18, 0.78) then
-                                    coroutine.yield(false)
-                                end
-                                if not nl then break end
-                                lineStart = nl + 1
                             end
+                            -- Check line 1 for o/g/usemtl
+                            local b1 = rawData:byte(1)
+                            if (b1 == 111 or b1 == 103) and (dataLen == 1 or rawData:byte(2) <= 32) then
+                                headerStarts[#headerStarts + 1] = 1
+                            elseif b1 == 117 and dataLen >= 6 and rawData:sub(1, 6) == "usemtl" and (dataLen == 6 or rawData:byte(7) <= 32) then
+                                headerStarts[#headerStarts + 1] = 1
+                            end
+                            collectHeaderTag("\no ")
+                            collectHeaderTag("\ng ")
+                            collectHeaderTag("\nusemtl ")
 
-                            if not tooLarge and groupHeaders >= 2 then
-                                if chunkStart <= dataLen then
-                                    chunks[#chunks + 1] = rawData:sub(chunkStart, dataLen)
+                            if #headerStarts >= 2 then
+                                -- Quick C-speed face count check (skip merging huge >18,000-face meshes)
+                                local faceCount = 0
+                                local fPos = 1
+                                local tooLarge = false
+                                while fPos <= dataLen do
+                                    local ff = string.find(rawData, "\nf ", fPos, true)
+                                    if not ff then break end
+                                    faceCount = faceCount + 1
+                                    if faceCount > 18000 then
+                                        tooLarge = true
+                                        break
+                                    end
+                                    if faceCount % 4096 == 0 and not hasCpuBudget(0.40, 0.55, 0.86, true) then
+                                        coroutine.yield(false)
+                                    end
+                                    fPos = ff + 3
                                 end
-                                parseData = "g merged\n" .. table.concat(chunks)
-                                didMerge = true
+
+                                if not tooLarge then
+                                    table.sort(headerStarts)
+                                    local chunks = {}
+                                    local chunkStart = 1
+                                    for hi = 1, #headerStarts do
+                                        local hStart = headerStarts[hi]
+                                        if hStart >= chunkStart then
+                                            if hStart > chunkStart then
+                                                chunks[#chunks + 1] = rawData:sub(chunkStart, hStart - 1)
+                                            end
+                                            local nl = string.find(rawData, "\n", hStart, true)
+                                            chunkStart = nl and (nl + 1) or (dataLen + 1)
+                                        end
+                                    end
+                                    if chunkStart <= dataLen then
+                                        chunks[#chunks + 1] = rawData:sub(chunkStart, dataLen)
+                                    end
+                                    parseData = "g merged\n" .. table.concat(chunks)
+                                    didMerge = true
+                                end
                             end
                         end
 
@@ -5518,14 +5555,18 @@ if CLIENT then
             return true, texCounts, matCounts
         end)
 
+        local lastBuildStepTime = timer.curtime()
         hook.add("think", "build", function()
             if not buildThread then
                 hook.remove("think", "build")
                 return
             end
+            local nowBuild = timer.curtime()
+            local buildStarved = (nowBuild - lastBuildStepTime) >= 0.18
             local steps = 0
-            while steps < 4 and hasCpuBudget(0.14, 0.18, 0.78) do
+            while steps < 24 and hasCpuBudget(0.45, 0.55, 0.85, buildStarved and steps == 0) do
                 steps = steps + 1
+                lastBuildStepTime = nowBuild
                 clientState.touchLoadHeartbeat()
                 local callOk, res, texCounts, matCounts = pcall(buildThread)
                 if not callOk then
