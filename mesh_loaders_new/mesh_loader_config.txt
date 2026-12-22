@@ -7,7 +7,7 @@
 
 V2.23
     Added multi-material OBJ + MTL support (mtl, TextureBaseURL, Materials = { ... }, AddFlags/RemoveFlags, InheritBumpMap/InheritEnvMap/InheritTexture, MtlLoadBumpMaps, MtlUseDiffuseColor, MtlUseAlpha, MtlStripPaths, MtlTextureExt)
-    Added Clones = { ... } mesh cloning (shorthand parent strings, per-clone overrides, partial FixAngles merge, SwapInput remapping) for wheels, calipers, brake glows, etc.
+    Added Clones = { ... } mesh cloning (shorthand parent strings, per-clone overrides, partial FixAngles merge, TextureSwaps overrides, Materials merge) for wheels, calipers, brake glows, etc.
     Added DrawOrder = <number> for deterministic draw order on overlapping translucent meshes/materials (e.g. lights behind glass)
     Compatible with Core V2.28 & UI V2.27 (ConfigSchema remains 1)
 
@@ -205,7 +205,7 @@ Now that this has been said, go scroll down
     MtlUseDiffuseColor--------------Bool (default false, opt-in): applies .mtl Kd RGB diffuse tint to ColorAndAlpha.
     MtlUseAlpha---------------------Bool (default false, opt-in): applies .mtl d/Tr opacity to ColorAndAlpha.a (and adds translucent flag 2097152 when d < 1 unless MtlAutoTranslucent = false).
     Materials-----------------------Table of per-material overrides keyed by .mtl/usemtl name (or fallback texture filename). Each entry inherits all base mesh settings and can override any field, plus AddFlags, RemoveFlags, InheritBumpMap, InheritEnvMap, InheritTexture, Skip = true, ColorCommand, TextureSwaps, etc.
-    Clones--------------------------List of clones that inherit this mesh's settings with per-clone overrides (great for 4 wheels/calipers/brake glows!). Accepts either shorthand Parent strings (e.g. Clones = { "Wheel_Front_Right", "Wheel_Rear_Left", "Wheel_Rear_Right" }) or override tables (e.g. { Parent = "Wheel_Front_Right", offsetAngle = Angle(0,0,180), FixAngles = { invert = true }, SwapInput = "TemperatureFR" }). Supports partial FixAngles merge, SwapInput remapping, AddFlags/RemoveFlags, and Materials merge.
+    Clones--------------------------List of clones that inherit this mesh's settings with per-clone overrides (great for 4 wheels/calipers/brake glows!). Accepts either shorthand Parent strings (e.g. Clones = { "Wheel_Front_Right", "Wheel_Rear_Left", "Wheel_Rear_Right" }) or override tables (e.g. { Parent = "Wheel_Front_Right", offsetAngle = Angle(0,0,180), FixAngles = { invert = true }, TextureSwaps = { ... } }). Supports partial FixAngles merge, TextureSwaps overrides, AddFlags/RemoveFlags, and Materials merge.
     DrawOrder-----------------------Optional number (e.g. 1, 2, 3) for overlapping translucent meshes/materials (like lights behind glass). Lower numbers draw first (behind), higher numbers draw on top, locked from every camera angle via PostDrawTranslucentRenderables. Leave unset for normal engine rendering.
     
     
@@ -701,10 +701,15 @@ local meshes = {
             -- Clones Example (define a wheel/caliper/brake glow ONCE and clone to other corners!):
             -- Shorthand for rims/tyres (Parent-only):
             Clones = { "Wheel_Front_Right", "Wheel_Rear_Left", "Wheel_Rear_Right" },
-            -- Or with per-clone overrides (e.g. mirrored caliper or brake glow SwapInput):
+            -- Or with per-clone overrides (e.g. mirrored caliper or per-corner TextureSwaps):
             -- Clones = {
             --     { Parent = "Wheel_Front_Right", offsetAngle = Angle(0, 0, 180), FixAngles = { invert = true } },
-            --     { Parent = "Wheel_Front_Right", SwapInput = "TemperatureFR" },
+            --     {
+            --         Parent = "Wheel_Front_Right",
+            --         TextureSwaps = {
+            --             ["TemperatureFR"] = { highlight = true, color = Color(255, 80, 0, 255), dynamic = true, dynamicMin = 200, dynamicMax = 800 },
+            --         },
+            --     },
             -- },
             --]]
            --[[

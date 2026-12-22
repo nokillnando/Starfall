@@ -11,10 +11,10 @@ local Version = "2.28"
 V2.28
     Multi-Material OBJ + MTL Loading & Per-Material Inheritance:
     - Added native Wavefront .mtl support (mtl = "url" or mtl = true / "auto") and TextureBaseURL resolution (including GitHub /tree/ & /blob/ links, basename stripping or relative subfolders via MtlStripPaths, and optional MtlTextureExt extension rewriting)
-    - Added yield-aware OBJ usemtl grouping so a single Blender-exported multi-material .obj spawns 1 hologram per unique material (auto-chunking groups > 9,000 tris) while inheriting all base mesh settings
-    - Added per-material manual override table (Materials = { ["MatName"] = { ... } }) inside any mesh entry with AddFlags/RemoveFlags, InheritBumpMap/InheritEnvMap/InheritTexture, Skip, ColorCommand, TextureSwaps, Pearlescent, and opt-in MtlUseDiffuseColor / MtlUseAlpha / MtlAutoTranslucent / MtlLoadBumpMaps / MtlLoadEnvMaps controls
+    - Added yield-aware per-material OBJ indexing & vertex-compacted chunked parsing (1 material/chunk per tick, auto-chunking > 20,000 tris with 9,500-tri fallback) so a single Blender-exported multi-material .obj spawns 1 hologram per unique material without single-tick CPU spikes
+    - Added per-material manual override table (Materials = { ["MatName"] = { ... } }) inside any mesh entry with AddFlags/RemoveFlags, partial FixAngles merge, InheritBumpMap/InheritEnvMap/InheritTexture, Skip, ColorCommand, TextureSwaps, Pearlescent, and opt-in MtlUseDiffuseColor / MtlUseAlpha / MtlAutoTranslucent / MtlLoadBumpMaps / MtlLoadEnvMaps controls
     - Expanded MTL material slots cleanly into !booth Tab 3 (with material slot labels & ready-to-paste override chunk export), Presets, multiplayer submesh sync, and server-side wire/chat registration
-    - Added Clones = { ... } mesh cloning (supports shorthand parent strings, per-clone transforms/overrides, partial FixAngles merge, SwapInput remapping, AddFlags/RemoveFlags, and MTL Materials merge)
+    - Added Clones = { ... } mesh cloning (supports shorthand parent strings, per-clone transforms/overrides, partial FixAngles merge, TextureSwaps overrides, AddFlags/RemoveFlags, and MTL Materials merge)
     - Added client stutter watchdog & hologram recovery sweep (re-binds meshes/materials/parents/render bounds or recreates invalidated holos after >= 0.45s freezes/PVS drops) and tightened texQueue CPU headroom (1 task/tick) + zero-regex URL helpers
 
 V2.27
@@ -219,7 +219,7 @@ local function expandClonedMeshes(meshes)
 
                     local special = {
                         Flags = true, AddFlags = true, RemoveFlags = true,
-                        FixAngles = true, SwapInput = true, Materials = true,
+                        FixAngles = true, Materials = true,
                         Pearlescent = true, part = true, variant = true, Clones = true,
                     }
 
@@ -255,29 +255,6 @@ local function expandClonedMeshes(meshes)
                         copy.FixAngles = hasAxis and merged or nil
                     end
 
-                    -- SwapInput shorthand: clones base TextureSwaps and re-points wire input name
-                    if type(ov.SwapInput) == "string" and ov.SwapInput ~= "" and type(copy.TextureSwaps) == "table" then
-                        local keys = {}
-                        for sk in pairs(copy.TextureSwaps) do keys[#keys + 1] = sk end
-                        if #keys == 1 then
-                            local onlyKey = keys[1]
-                            local def = copy.TextureSwaps[onlyKey]
-                            if type(def) == "table" then
-                                def.input = nil
-                            end
-                            copy.TextureSwaps = { [ov.SwapInput] = def }
-                        else
-                            for _, sk in ipairs(keys) do
-                                local def = copy.TextureSwaps[sk]
-                                if type(def) == "table" then
-                                    def.input = ov.SwapInput
-                                elseif type(def) == "string" then
-                                    copy.TextureSwaps[sk] = { texture = def, input = ov.SwapInput }
-                                end
-                            end
-                        end
-                    end
-
                     -- Flags / AddFlags / RemoveFlags
                     if type(ov.Flags) == "table" then
                         copy.Flags = cloneVal(ov.Flags)
@@ -296,7 +273,13 @@ local function expandClonedMeshes(meshes)
                         for mKey, mOv in pairs(ov.Materials) do
                             if type(mOv) == "table" and type(copy.Materials[mKey]) == "table" then
                                 for mk, mv in pairs(mOv) do
-                                    copy.Materials[mKey][mk] = cloneVal(mv)
+                                    if mk == "FixAngles" and type(mv) == "table" and type(copy.Materials[mKey].FixAngles) == "table" then
+                                        for fk, fv in pairs(mv) do
+                                            copy.Materials[mKey].FixAngles[fk] = fv
+                                        end
+                                    else
+                                        copy.Materials[mKey][mk] = cloneVal(mv)
+                                    end
                                 end
                             else
                                 copy.Materials[mKey] = cloneVal(mOv)
@@ -4107,8 +4090,29 @@ if CLIENT then
         return result
     end
 
-    function MtlHelper.splitObjByMaterial(rawData, maxChunkTris)
-        local maxTris = tonumber(maxChunkTris) or 20000
+    local function parseIntRange(str, a, b)
+        if a > b then return nil end
+        local neg = false
+        local c = str:byte(a)
+        if c == 45 then -- '-'
+            neg = true
+            a = a + 1
+            if a > b then return nil end
+        elseif c == 43 then -- '+'
+            a = a + 1
+            if a > b then return nil end
+        end
+        local val = 0
+        for i = a, b do
+            local d = str:byte(i) - 48
+            if d < 0 or d > 9 then return nil end
+            val = val * 10 + d
+        end
+        return neg and -val or val
+    end
+
+    -- Pass 1: yield-aware single linear scan indexing v/vt/vn byte ranges and grouping faces by usemtl
+    function MtlHelper.indexObjByMaterial(rawData)
         local dataLen = #rawData
         local minX, maxX = math.huge, -math.huge
         local minY, maxY = math.huge, -math.huge
@@ -4116,32 +4120,15 @@ if CLIENT then
         local vFound = false
         -- On large OBJs (>350KB), sample vertices with a stride for bounds so we don't parse 50,000+ floats in Lua
         local boundsStride = dataLen > 350000 and math.max(1, math.floor(dataLen / 180000)) or 1
-        local vertIdx = 0
 
-        local vertexBlocks = {}
-        local vRunStart, vRunEnd = nil, nil
-        local function flushVRun()
-            if vRunStart then
-                vertexBlocks[#vertexBlocks + 1] = rawData:sub(vRunStart, vRunEnd)
-                vRunStart, vRunEnd = nil, nil
-            end
-        end
+        local vS, vE, vCount = {}, {}, 0
+        local vtS, vtE, vtCount = {}, {}, 0
+        local vnS, vnE, vnCount = {}, {}, 0
 
         local matOrder = {}
         local matNameToIdx = {}
-        -- Per-material list of { startPos, endPos, tris } contiguous face-line blocks (avoids 100k+ per-line strings!)
-        local matFaceBlocks = {}
-        local hasNegativeIndex = false
+        local matFaces = {}
         local currentMatIdx = nil
-        local fRunMat, fRunStart, fRunEnd, fRunTris = nil, nil, nil, 0
-
-        local function flushFRun()
-            if fRunMat and fRunStart then
-                local blocks = matFaceBlocks[fRunMat]
-                blocks[#blocks + 1] = { s = fRunStart, e = fRunEnd, t = fRunTris }
-                fRunMat, fRunStart, fRunEnd, fRunTris = nil, nil, nil, 0
-            end
-        end
 
         local function getOrCreateMatIdx(matName)
             local idx = matNameToIdx[matName]
@@ -4149,7 +4136,7 @@ if CLIENT then
                 idx = #matOrder + 1
                 matOrder[idx] = matName
                 matNameToIdx[matName] = idx
-                matFaceBlocks[idx] = {}
+                matFaces[idx] = { fS = {}, fE = {}, fT = {}, count = 0 }
             end
             return idx
         end
@@ -4169,6 +4156,7 @@ if CLIENT then
             local neg = false
             while fp <= ePos do
                 local b = rawData:byte(fp)
+                if b == 35 then break end -- '#' inline comment
                 if b > 32 then
                     if b == 45 then neg = true end -- '-'
                     if not inTok then
@@ -4188,7 +4176,6 @@ if CLIENT then
         while lineStart <= dataLen do
             local nl = string.find(rawData, "\n", lineStart, true)
             local lineEnd = nl and (nl - 1) or dataLen
-            local rawLineEnd = lineEnd
             if lineEnd >= lineStart and rawData:byte(lineEnd) == 13 then
                 lineEnd = lineEnd - 1
             end
@@ -4198,19 +4185,15 @@ if CLIENT then
                 p = p + 1
             end
 
-            local handledV = false
-            local handledF = false
             if p <= lineEnd then
                 local b1 = rawData:byte(p)
-                if b1 == 118 and p < lineEnd then -- 'v', 'vt', 'vn', 'vp'
+                if b1 == 118 and p < lineEnd then -- 'v', 'vt', 'vn'
                     local b2 = rawData:byte(p + 1)
                     if b2 == 32 or b2 == 9 then
-                        handledV = true
-                        flushFRun()
-                        if not vRunStart then vRunStart = lineStart end
-                        vRunEnd = rawLineEnd
-                        vertIdx = vertIdx + 1
-                        if boundsStride == 1 or (vertIdx % boundsStride) == 1 then
+                        vCount = vCount + 1
+                        vS[vCount] = p
+                        vE[vCount] = lineEnd
+                        if boundsStride == 1 or (vCount % boundsStride) == 1 then
                             local x, p1 = parseNextFloat(rawData, p + 2, lineEnd)
                             local y, p2, z
                             if x then
@@ -4227,19 +4210,23 @@ if CLIENT then
                                 vFound = true
                             end
                         end
-                    elseif (b2 == 116 or b2 == 110 or b2 == 112) and (p + 2) <= lineEnd then
+                    elseif b2 == 116 and (p + 2) <= lineEnd then
                         local b3 = rawData:byte(p + 2)
                         if b3 == 32 or b3 == 9 then
-                            handledV = true
-                            flushFRun()
-                            if not vRunStart then vRunStart = lineStart end
-                            vRunEnd = rawLineEnd
+                            vtCount = vtCount + 1
+                            vtS[vtCount] = p
+                            vtE[vtCount] = lineEnd
+                        end
+                    elseif b2 == 110 and (p + 2) <= lineEnd then
+                        local b3 = rawData:byte(p + 2)
+                        if b3 == 32 or b3 == 9 then
+                            vnCount = vnCount + 1
+                            vnS[vnCount] = p
+                            vnE[vnCount] = lineEnd
                         end
                     end
                 elseif b1 == 117 and (p + 5) <= lineEnd and rawData:sub(p, p + 5) == "usemtl" then
                     if (p + 5) == lineEnd or rawData:byte(p + 6) == 32 or rawData:byte(p + 6) == 9 then
-                        flushVRun()
-                        flushFRun()
                         local mName = (p + 6 <= lineEnd) and MtlHelper.trim(rawData:sub(p + 7, lineEnd)) or ""
                         if mName == "" then mName = "default" end
                         currentMatIdx = getOrCreateMatIdx(mName)
@@ -4247,28 +4234,31 @@ if CLIENT then
                 elseif b1 == 102 and p < lineEnd then -- 'f'
                     local b2 = rawData:byte(p + 1)
                     if b2 == 32 or b2 == 9 then
-                        handledF = true
-                        flushVRun()
                         if not currentMatIdx then
                             currentMatIdx = getOrCreateMatIdx("default")
                         end
                         local fTris, hasNeg = countFaceTrisRange(p + 2, lineEnd)
-                        if hasNeg then hasNegativeIndex = true end
-                        -- Keep each contiguous block <= maxTris so chunking is O(blocks) instead of O(faces)!
-                        if fRunMat ~= currentMatIdx or (fRunTris > 0 and (fRunTris + fTris) > maxTris) then
-                            flushFRun()
-                            fRunMat = currentMatIdx
-                            fRunStart = lineStart
-                            fRunTris = 0
+                        if fTris > 0 then
+                            local mf = matFaces[currentMatIdx]
+                            local n = mf.count + 1
+                            mf.count = n
+                            mf.fS[n] = p + 2
+                            mf.fE[n] = lineEnd
+                            mf.fT[n] = fTris
+                            if hasNeg then
+                                if not mf.fCurV then
+                                    mf.fCurV = {}
+                                    mf.fCurVt = {}
+                                    mf.fCurVn = {}
+                                end
+                                mf.fCurV[n] = vCount
+                                mf.fCurVt[n] = vtCount
+                                mf.fCurVn[n] = vnCount
+                            end
                         end
-                        fRunEnd = rawLineEnd
-                        fRunTris = fRunTris + fTris
                     end
                 end
             end
-
-            if not handledV then flushVRun() end
-            if not handledF then flushFRun() end
 
             linesChecked = linesChecked + 1
             if linesChecked % 2048 == 0 and not hasCpuBudget(0.40, 0.55, 0.86, true) then
@@ -4277,8 +4267,6 @@ if CLIENT then
             if not nl then break end
             lineStart = nl + 1
         end
-        flushVRun()
-        flushFRun()
 
         local bounds = nil
         if vFound then
@@ -4297,101 +4285,194 @@ if CLIENT then
             }
         end
 
-        local groupKeyToMatIdx = {}
-        local outLines = {}
+        return {
+            raw = rawData,
+            vS = vS, vE = vE, vCount = vCount,
+            vtS = vtS, vtE = vtE, vtCount = vtCount,
+            vnS = vnS, vnE = vnE, vnCount = vnCount,
+            matOrder = matOrder,
+            matFaces = matFaces,
+            bounds = bounds,
+        }
+    end
 
-        if not hasNegativeIndex then
-            -- Fast path: emit contiguous v/vt/vn blocks + contiguous material face blocks (10x-50x fewer allocations!)
-            for bi = 1, #vertexBlocks do
-                outLines[#outLines + 1] = vertexBlocks[bi]
-            end
-            for matIdx = 1, #matOrder do
-                local blocks = matFaceBlocks[matIdx]
-                if blocks and #blocks > 0 then
-                    local chunkNum = 1
-                    local chunkTris = 0
-                    local gKey = "__ml_m" .. matIdx .. "_" .. chunkNum
-                    groupKeyToMatIdx[gKey] = matIdx
-                    outLines[#outLines + 1] = "g " .. gKey
+    -- Pass 2 helper: builds a compact, self-contained OBJ string containing ONLY the vertices referenced by [faceStart..faceEnd]
+    function MtlHelper.buildChunkObj(indexed, matIdx, faceStart, faceEnd, groupName)
+        local mf = indexed.matFaces[matIdx]
+        if not mf or faceStart > faceEnd then return nil end
 
-                    for bi = 1, #blocks do
-                        local blk = blocks[bi]
-                        if chunkTris > 0 and (chunkTris + blk.t) > maxTris then
-                            chunkNum = chunkNum + 1
-                            chunkTris = 0
-                            gKey = "__ml_m" .. matIdx .. "_" .. chunkNum
-                            groupKeyToMatIdx[gKey] = matIdx
-                            outLines[#outLines + 1] = "g " .. gKey
+        local raw = indexed.raw
+        local vS, vE, vCount = indexed.vS, indexed.vE, indexed.vCount
+        local vtS, vtE, vtCount = indexed.vtS, indexed.vtE, indexed.vtCount
+        local vnS, vnE, vnCount = indexed.vnS, indexed.vnE, indexed.vnCount
+        local fS, fE = mf.fS, mf.fE
+        local fCurV, fCurVt, fCurVn = mf.fCurV, mf.fCurVt, mf.fCurVn
+
+        local vMap, vtMap, vnMap = {}, {}, {}
+        local chunkV, chunkVt, chunkVn, chunkF = {}, {}, {}, {}
+        local nextV, nextVt, nextVn = 0, 0, 0
+        local faceToks = {}
+
+        for fi = faceStart, faceEnd do
+            local pos = fS[fi]
+            local fEnd = fE[fi]
+            local curV = (fCurV and fCurV[fi]) or vCount
+            local curVt = (fCurVt and fCurVt[fi]) or vtCount
+            local curVn = (fCurVn and fCurVn[fi]) or vnCount
+
+            local tokCount = 1
+            faceToks[1] = "f"
+
+            while pos <= fEnd do
+                while pos <= fEnd and raw:byte(pos) <= 32 do pos = pos + 1 end
+                if pos > fEnd or raw:byte(pos) == 35 then break end
+                local ts = pos
+                while pos <= fEnd and raw:byte(pos) > 32 do pos = pos + 1 end
+                local te = pos - 1
+
+                local slash1, slash2 = nil, nil
+                for si = ts, te do
+                    if raw:byte(si) == 47 then -- '/'
+                        if not slash1 then
+                            slash1 = si
+                        else
+                            slash2 = si
+                            break
                         end
-                        outLines[#outLines + 1] = rawData:sub(blk.s, blk.e)
-                        chunkTris = chunkTris + blk.t
+                    end
+                end
+
+                local vi, vti, vni
+                if not slash1 then
+                    vi = parseIntRange(raw, ts, te)
+                else
+                    vi = parseIntRange(raw, ts, slash1 - 1)
+                    if slash2 then
+                        if slash2 > slash1 + 1 then
+                            vti = parseIntRange(raw, slash1 + 1, slash2 - 1)
+                        end
+                        if slash2 < te then
+                            vni = parseIntRange(raw, slash2 + 1, te)
+                        end
+                    elseif slash1 < te then
+                        vti = parseIntRange(raw, slash1 + 1, te)
+                    end
+                end
+
+                if vi and vi < 0 then vi = curV + vi + 1 end
+                if vti and vti < 0 then vti = curVt + vti + 1 end
+                if vni and vni < 0 then vni = curVn + vni + 1 end
+
+                if vi and vi >= 1 and vi <= vCount then
+                    local nvi = vMap[vi]
+                    if not nvi then
+                        nextV = nextV + 1
+                        nvi = nextV
+                        vMap[vi] = nvi
+                        chunkV[nvi] = raw:sub(vS[vi], vE[vi])
+                    end
+
+                    local nvti = nil
+                    if vti and vti >= 1 and vti <= vtCount then
+                        nvti = vtMap[vti]
+                        if not nvti then
+                            nextVt = nextVt + 1
+                            nvti = nextVt
+                            vtMap[vti] = nvti
+                            chunkVt[nvti] = raw:sub(vtS[vti], vtE[vti])
+                        end
+                    end
+
+                    local nvni = nil
+                    if vni and vni >= 1 and vni <= vnCount then
+                        nvni = vnMap[vni]
+                        if not nvni then
+                            nextVn = nextVn + 1
+                            nvni = nextVn
+                            vnMap[vni] = nvni
+                            chunkVn[nvni] = raw:sub(vnS[vni], vnE[vni])
+                        end
+                    end
+
+                    tokCount = tokCount + 1
+                    if nvti and nvni then
+                        faceToks[tokCount] = nvi .. "/" .. nvti .. "/" .. nvni
+                    elseif nvni then
+                        faceToks[tokCount] = nvi .. "//" .. nvni
+                    elseif nvti then
+                        faceToks[tokCount] = nvi .. "/" .. nvti
+                    else
+                        faceToks[tokCount] = tostring(nvi)
                     end
                 end
             end
-        else
-            -- Relative/negative face index fallback: preserve exact v/vt/vn interleaving, replace o/g/usemtl with material chunk groups
-            local runCounter = {}
-            local activeMat = nil
-            local activeChunkTris = 0
-            local ls = 1
-            local lc = 0
-            while ls <= dataLen do
-                local nl = string.find(rawData, "\n", ls, true)
-                local le = nl and (nl - 1) or dataLen
-                if le >= ls and rawData:byte(le) == 13 then le = le - 1 end
-                local p = ls
-                while p <= le and (rawData:byte(p) == 32 or rawData:byte(p) == 9) do p = p + 1 end
-                if p <= le then
-                    local b1 = rawData:byte(p)
-                    if b1 == 117 and (p + 5) <= le and rawData:sub(p, p + 5) == "usemtl"
-                        and ((p + 5) == le or rawData:byte(p + 6) == 32 or rawData:byte(p + 6) == 9) then
-                        local mName = (p + 6 <= le) and MtlHelper.trim(rawData:sub(p + 7, le)) or ""
-                        if mName == "" then mName = "default" end
-                        local mIdx = matNameToIdx[mName] or 1
-                        if activeMat ~= mIdx then
-                            activeMat = mIdx
-                            runCounter[mIdx] = (runCounter[mIdx] or 0) + 1
-                            activeChunkTris = 0
-                            local gKey = "__ml_m" .. mIdx .. "_" .. runCounter[mIdx]
-                            groupKeyToMatIdx[gKey] = mIdx
-                            outLines[#outLines + 1] = "g " .. gKey
-                        end
-                    elseif (b1 == 111 or b1 == 103) and (p == le or rawData:byte(p + 1) == 32 or rawData:byte(p + 1) == 9) then
-                        -- Strip o/g splits so faces stay grouped by usemtl
-                    elseif b1 == 102 and p < le and (rawData:byte(p + 1) == 32 or rawData:byte(p + 1) == 9) then
-                        local fLine = rawData:sub(p, le)
-                        if not activeMat then
-                            activeMat = matNameToIdx["default"] or 1
-                            runCounter[activeMat] = (runCounter[activeMat] or 0) + 1
-                            activeChunkTris = 0
-                            local gKey = "__ml_m" .. activeMat .. "_" .. runCounter[activeMat]
-                            groupKeyToMatIdx[gKey] = activeMat
-                            outLines[#outLines + 1] = "g " .. gKey
-                        end
-                        local fTris = countFaceTrisRange(p + 2, le)
-                        if activeChunkTris > 0 and (activeChunkTris + fTris) > maxTris then
-                            runCounter[activeMat] = (runCounter[activeMat] or 0) + 1
-                            activeChunkTris = 0
-                            local gKey = "__ml_m" .. activeMat .. "_" .. runCounter[activeMat]
-                            groupKeyToMatIdx[gKey] = activeMat
-                            outLines[#outLines + 1] = "g " .. gKey
-                        end
-                        outLines[#outLines + 1] = fLine
-                        activeChunkTris = activeChunkTris + fTris
-                    elseif b1 == 118 and p < le then
-                        outLines[#outLines + 1] = rawData:sub(p, le)
-                    end
-                end
-                lc = lc + 1
-                if lc % 2048 == 0 and not hasCpuBudget(0.40, 0.55, 0.86, true) then
-                    coroutine.yield(false)
-                end
-                if not nl then break end
-                ls = nl + 1
+
+            if tokCount >= 4 then
+                chunkF[#chunkF + 1] = table.concat(faceToks, " ", 1, tokCount)
+            end
+
+            if (fi - faceStart) % 1024 == 1023 and not hasCpuBudget(0.40, 0.55, 0.86, true) then
+                coroutine.yield(false)
             end
         end
 
-        return table.concat(outLines, "\n"), matOrder, groupKeyToMatIdx, bounds
+        if #chunkF == 0 then return nil end
+
+        local parts = {}
+        if nextV > 0 then parts[#parts + 1] = table.concat(chunkV, "\n") end
+        if nextVt > 0 then parts[#parts + 1] = table.concat(chunkVt, "\n") end
+        if nextVn > 0 then parts[#parts + 1] = table.concat(chunkVn, "\n") end
+        parts[#parts + 1] = "g " .. (groupName or ("__ml_m" .. matIdx))
+        parts[#parts + 1] = table.concat(chunkF, "\n")
+        return table.concat(parts, "\n")
+    end
+
+    -- Builds Mesh object(s) for a SINGLE material slot, yielding before every mesh.createFromObj chunk call
+    -- Automatically splits any failing >9,500-tri chunk into smaller sub-chunks without re-parsing other materials
+    function MtlHelper.buildMaterialMeshes(indexed, matIdx, maxChunkTris, fallbackChunkTris)
+        local mf = indexed and indexed.matFaces and indexed.matFaces[matIdx]
+        if not mf or mf.count == 0 then return {} end
+
+        local maxTris = tonumber(maxChunkTris) or 20000
+        local fallbackTris = tonumber(fallbackChunkTris) or 9500
+        local fT = mf.fT
+        local resultMeshes = {}
+
+        local function buildRange(startF, endF, limitTris, subId)
+            local f = startF
+            local chunkIdx = 0
+            while f <= endF do
+                chunkIdx = chunkIdx + 1
+                local cStart = f
+                local cTris = 0
+                while f <= endF do
+                    local ft = fT[f]
+                    if cTris > 0 and (cTris + ft) > limitTris then
+                        break
+                    end
+                    cTris = cTris + ft
+                    f = f + 1
+                end
+                local cEnd = f - 1
+                local gKey = "__ml_m" .. matIdx .. "_" .. subId .. "_" .. chunkIdx
+                local chunkObj = MtlHelper.buildChunkObj(indexed, matIdx, cStart, cEnd, gKey)
+                if chunkObj then
+                    -- Start each chunk's mesh.createFromObj on a fresh tick so large multi-material OBJs never spike CPU in one go
+                    coroutine.yield(false)
+                    local ok, meshTable = pcall(mesh.createFromObj, chunkObj, true)
+                    if ok and type(meshTable) == "table" and next(meshTable) then
+                        for _, hm in pairs(meshTable) do
+                            resultMeshes[#resultMeshes + 1] = hm
+                        end
+                    elseif limitTris > fallbackTris and cEnd > cStart then
+                        buildRange(cStart, cEnd, fallbackTris, subId .. "s" .. chunkIdx)
+                    end
+                end
+            end
+        end
+
+        buildRange(1, mf.count, maxTris, "c")
+        return resultMeshes
     end
 
     function MtlHelper.findOverride(materialsTbl, matName, mtlEntry)
@@ -4478,6 +4559,7 @@ if CLIENT then
             Flags = true,
             AddFlags = true,
             RemoveFlags = true,
+            FixAngles = true,
             InheritTexture = true,
             InheritBumpMap = true,
             InheritEnvMap = true,
@@ -4489,7 +4571,7 @@ if CLIENT then
 
         for k, val in pairs(ov) do
             if not specialKeys[k] then
-                if (k == "ColorCommand" or k == "Part" or k == "DrawOrder") and (val == false or val == "") then
+                if (k == "ColorCommand" or k == "Part" or k == "Parent" or k == "AngleFixTarget" or k == "DrawOrder") and (val == false or val == "") then
                     subV[k] = nil
                 elseif k == "TextureSwaps" and val == false then
                     subV.TextureSwaps = nil
@@ -4511,6 +4593,20 @@ if CLIENT then
         if ov.variant ~= nil then subV.Variant = tonumber(ov.variant) or 1 end
         if ov.Part ~= nil then subV.Part = (ov.Part ~= false and ov.Part ~= "") and ov.Part or nil end
         if ov.Variant ~= nil then subV.Variant = tonumber(ov.Variant) or 1 end
+
+        -- Partial FixAngles merge (e.g. { invert = true } keeps base pitch/yaw/roll) or false to disable
+        if ov.FixAngles == false then
+            subV.FixAngles = nil
+        elseif type(ov.FixAngles) == "table" then
+            local merged = type(subV.FixAngles) == "table" and table.copy(subV.FixAngles) or {}
+            for fk, fv in pairs(ov.FixAngles) do
+                merged[fk] = fv
+            end
+            local hasAxis = (merged.pitch ~= nil and merged.pitch ~= false)
+                or (merged.yaw ~= nil and merged.yaw ~= false)
+                or (merged.roll ~= nil and merged.roll ~= false)
+            subV.FixAngles = hasAxis and merged or nil
+        end
 
         if ov.InheritTexture == true then subV.texture = baseV.texture end
         if ov.InheritBumpMap == true then subV.BumpMapLink = baseV.BumpMapLink end
@@ -4606,72 +4702,33 @@ if CLIENT then
 
                         local mtlObjKey = v.mdl and ("MTL:" .. v.mdl) or nil
                         local cachedSplit = mtlObjKey and builtObjCache[mtlObjKey]
-                        local matOrder, matMeshes, objBounds
+                        local indexed, matOrder, matMeshes, objBounds
 
                         if cachedSplit and cachedSplit.raw == rawData then
+                            indexed = cachedSplit.indexed
                             matOrder = cachedSplit.matOrder
                             matMeshes = cachedSplit.matMeshes
                             objBounds = cachedSplit.bounds
-                            if debugPrints then print(W, "Reused multi-material geometry for mesh ", G, idx) end
+                            if debugPrints then print(W, "Reused multi-material index/geometry for mesh ", G, idx) end
                         else
-                            local parseData, order, groupKeyToMatIdx, bounds = MtlHelper.splitObjByMaterial(rawData, 20000)
-                            objBounds = bounds
-                            matOrder = order
+                            indexed = MtlHelper.indexObjByMaterial(rawData)
+                            objBounds = indexed.bounds
+                            matOrder = indexed.matOrder
                             matMeshes = {}
-
-                            coroutine.yield(false)
-                            local ok, meshTable = pcall(mesh.createFromObj, parseData, true)
-                            if not ok or type(meshTable) ~= "table" or not next(meshTable) then
-                                -- Automatic fallback to 9,500-tri chunks for older 32-bit/DX9 clients if 20k failed
-                                coroutine.yield(false)
-                                parseData, order, groupKeyToMatIdx, bounds = MtlHelper.splitObjByMaterial(rawData, 9500)
-                                matOrder = order
-                                coroutine.yield(false)
-                                ok, meshTable = pcall(mesh.createFromObj, parseData, true)
-                            end
-                            if (not ok or type(meshTable) ~= "table" or not next(meshTable)) then
-                                coroutine.yield(false)
-                                ok, meshTable = pcall(mesh.createFromObj, rawData, true)
-                                if ok and type(meshTable) == "table" then
-                                    matOrder = { matOrder[1] or "default" }
-                                    matMeshes[1] = {}
-                                    for _, hm in pairs(meshTable) do
-                                        table.insert(matMeshes[1], hm)
-                                    end
-                                end
-                            else
-                                for gName, hm in pairs(meshTable) do
-                                    local mIdx = groupKeyToMatIdx[gName]
-                                    if not mIdx and type(gName) == "string" then
-                                        local pos = string.find(gName, "__ml_m", 1, true)
-                                        if pos then
-                                            local ePos = pos + 6
-                                            while ePos <= #gName do
-                                                local b = gName:byte(ePos)
-                                                if (b >= 48 and b <= 57) or b == 95 then
-                                                    ePos = ePos + 1
-                                                else
-                                                    break
-                                                end
-                                            end
-                                            mIdx = groupKeyToMatIdx[gName:sub(pos, ePos - 1)]
-                                        end
-                                    end
-                                    mIdx = mIdx or 1
-                                    matMeshes[mIdx] = matMeshes[mIdx] or {}
-                                    table.insert(matMeshes[mIdx], hm)
-                                end
-                            end
-
-                            if mtlObjKey and next(matMeshes) then
-                                builtObjCache[mtlObjKey] = {
+                            if mtlObjKey then
+                                cachedSplit = {
                                     raw = rawData,
+                                    indexed = indexed,
                                     matOrder = matOrder,
                                     matMeshes = matMeshes,
                                     bounds = objBounds
                                 }
+                                builtObjCache[mtlObjKey] = cachedSplit
                             end
                         end
+
+                        local baseFileName = (type(v.mdl) == "string" and (v.mdl:match("[^/]+$") or ("Mesh " .. idx)) or ("Mesh " .. idx))
+                        baseFileName = baseFileName:gsub("%%20", " "):gsub("%.obj$", "")
 
                         local texBaseURL = ""
                         if type(v.TextureBaseURL) == "string" and v.TextureBaseURL ~= "" then
@@ -4694,22 +4751,31 @@ if CLIENT then
                         local autoTranslucent = (v.MtlAutoTranslucent ~= false)
 
                         local addedSlots = 0
+                        local attemptedAnySlot = false
                         for matIdx = 1, #(matOrder or {}) do
-                            local slotMeshes = matMeshes[matIdx]
-                            if slotMeshes and #slotMeshes > 0 then
-                                local matName = matOrder[matIdx]
-                                -- If OBJ had no usemtl lines and MTL defines a single material, bind that single material
-                                if matName == "default" and #matOrder == 1 and parsedMtl and #parsedMtl.order == 1 then
-                                    matName = parsedMtl.order[1]
+                            local matName = matOrder[matIdx]
+                            -- If OBJ had no usemtl lines and MTL defines a single material, bind that single material
+                            if matName == "default" and #matOrder == 1 and parsedMtl and #parsedMtl.order == 1 then
+                                matName = parsedMtl.order[1]
+                            end
+
+                            local mtlEntry = nil
+                            if parsedMtl then
+                                mtlEntry = parsedMtl.byName[matName] or parsedMtl.byLower[matName:lower()]
+                            end
+
+                            local ov = MtlHelper.findOverride(v.Materials, matName, mtlEntry)
+                            if not (ov and ov.Skip == true) then
+                                attemptedAnySlot = true
+                                local slotMeshes = matMeshes[matIdx]
+                                if not slotMeshes then
+                                    progressData.currentMeshName = baseFileName .. " [" .. matName .. "]"
+                                    clientState.touchLoadHeartbeat()
+                                    slotMeshes = MtlHelper.buildMaterialMeshes(indexed, matIdx, 20000, 9500)
+                                    matMeshes[matIdx] = slotMeshes
                                 end
 
-                                local mtlEntry = nil
-                                if parsedMtl then
-                                    mtlEntry = parsedMtl.byName[matName] or parsedMtl.byLower[matName:lower()]
-                                end
-
-                                local ov = MtlHelper.findOverride(v.Materials, matName, mtlEntry)
-                                if not (ov and ov.Skip == true) then
+                                if slotMeshes and #slotMeshes > 0 then
                                     local subV = MtlHelper.cloneMeshEntry(v)
                                     subV._mtlName = matName
                                     subV._fromMtl = true
@@ -4762,6 +4828,34 @@ if CLIENT then
 
                                     table.insert(expandedMeshes, subV)
                                     addedSlots = addedSlots + 1
+                                end
+                            end
+                        end
+
+                        -- Fallback if per-material parsing produced 0 meshes (e.g. non-standard OBJ syntax)
+                        if addedSlots == 0 and attemptedAnySlot then
+                            coroutine.yield(false)
+                            local okRaw, rawTable = pcall(mesh.createFromObj, rawData, true)
+                            if okRaw and type(rawTable) == "table" and next(rawTable) then
+                                local fallbackMeshes = {}
+                                for _, hm in pairs(rawTable) do
+                                    fallbackMeshes[#fallbackMeshes + 1] = hm
+                                end
+                                local fallbackMatName = (matOrder and matOrder[1]) or (parsedMtl and parsedMtl.order[1]) or "default"
+                                local mtlEntry = parsedMtl and (parsedMtl.byName[fallbackMatName] or parsedMtl.byLower[fallbackMatName:lower()]) or nil
+                                local ov = MtlHelper.findOverride(v.Materials, fallbackMatName, mtlEntry)
+                                if not (ov and ov.Skip == true) then
+                                    local subV = MtlHelper.cloneMeshEntry(v)
+                                    subV._mtlName = fallbackMatName
+                                    subV._fromMtl = true
+                                    subV._parentMdl = v.mdl
+                                    subV._prebuiltObj = true
+                                    subV.meshBounds = objBounds
+                                    subV.holoMeshes = fallbackMeshes
+                                    subV.finalMesh = fallbackMeshes[#fallbackMeshes]
+                                    if ov then MtlHelper.applyOverride(subV, v, ov) end
+                                    table.insert(expandedMeshes, subV)
+                                    addedSlots = 1
                                 end
                             end
                         end
