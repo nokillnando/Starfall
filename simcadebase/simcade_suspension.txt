@@ -160,20 +160,29 @@ end
 
 if CLIENT then return end
 
+local TRACE_COLGROUP = (COLLISION_GROUP and COLLISION_GROUP.PLAYER) or 5
+
+local function isMoveableEnt(ent)
+    if not isValid(ent) then return false end
+    local phys = ent.getPhysicsObject and ent:getPhysicsObject()
+    if not isValid(phys) then return false end
+    return (not phys.isMoveable) or phys:isMoveable()
+end
+
 local function supportTrace(startPos, endPos, filter, minMass, hullSize, hullMin)
     if type(filter) == "function" then
         if SimcadeSuspension._countTraces then
             SimcadeSuspension._traceCount = (SimcadeSuspension._traceCount or 0) + 1
         end
-        return hullSize and trace.hull(startPos, endPos, hullMin or -hullSize, hullSize, filter, MASK.SOLID)
-            or trace.line(startPos, endPos, filter, MASK.SOLID)
+        return hullSize and trace.hull(startPos, endPos, hullMin or -hullSize, hullSize, filter, MASK.SOLID, TRACE_COLGROUP)
+            or trace.line(startPos, endPos, filter, MASK.SOLID, TRACE_COLGROUP)
     end
     for attempt = 1, 4 do
         if SimcadeSuspension._countTraces then
             SimcadeSuspension._traceCount = (SimcadeSuspension._traceCount or 0) + 1
         end
-        local tr = hullSize and trace.hull(startPos, endPos, hullMin or -hullSize, hullSize, filter, MASK.SOLID)
-            or trace.line(startPos, endPos, filter, MASK.SOLID)
+        local tr = hullSize and trace.hull(startPos, endPos, hullMin or -hullSize, hullSize, filter, MASK.SOLID, TRACE_COLGROUP)
+            or trace.line(startPos, endPos, filter, MASK.SOLID, TRACE_COLGROUP)
         local ent = tr.Entity
         if not tr.Hit or tr.HitWorld or not isValid(ent) then return tr end
         if not (ent.isPlayer and ent:isPlayer()) then
@@ -330,7 +339,7 @@ function SimcadeSuspension.traceWheelWall(w, mount, up, axle, phys, dt, mass, cf
     return best.HitPos, bestNormal
 end
 
-local function sampleTreadRay(w, mount, up, forward, radialUp, reach, filter, minMass, wallPoint, wallNormal, rays, startPos, correction, central, hullSize, best, bestDist, selected)
+local function sampleTreadRay(w, mount, up, forward, radialUp, reach, filter, minMass, wallPoint, wallNormal, rays, startPos, correction, central, hullSize, best, bestDist, selected, cfg)
     local length = reach - correction
     if length <= 0 then
         if rays then rays[#rays + 1] = { skipped = true } end
@@ -357,13 +366,17 @@ local function sampleTreadRay(w, mount, up, forward, radialUp, reach, filter, mi
             end
         end
     end
+    local moveable = not tr.HitWorld and isMoveableEnt(tr.Entity)
     if tr.StartSolid then
+        -- Never recover/launch off a buried moveable prop (e.g. another car's bumper clipping the wheel).
+        if moveable then return best, bestDist, selected end
         -- Only the central probe can recover a buried wheel. A shoulder inside a wall cannot support it.
         if central then best, bestDist = tr, w.radius * 0.6 end
     else
         local hn = tr.HitNormal
         local upDot = hn.x * up.x + hn.y * up.y + hn.z * up.z
-        if upDot > 0.25 then
+        local minUpDot = moveable and (cfg and cfg.moveableTreadMinUpDot or 0.70) or 0.25
+        if upDot > minUpDot then
             -- A flat step first meets the round tread at its edge, between
             -- stations. Resolve the arc there to avoid discrete jumps in travel.
             local hp = tr.HitPos
@@ -386,6 +399,13 @@ local function sampleTreadRay(w, mount, up, forward, radialUp, reach, filter, mi
                 end
             end
             local dist = drop + correction
+            if moveable and w.support ~= tr.Entity and w.isGrounded and w.contactPos then
+                local maxStep = w.radius * (cfg and cfg.moveableMaxStepRatio or 0.45)
+                local stepUp = (hp.x - w.contactPos.x) * up.x + (hp.y - w.contactPos.y) * up.y + (hp.z - w.contactPos.z) * up.z
+                if stepUp > maxStep then
+                    return best, bestDist, selected
+                end
+            end
             if not bestDist or dist < bestDist - 0.001 then best, bestDist = tr, dist end
         end
     end
@@ -409,7 +429,7 @@ function SimcadeSuspension.traceTread(w, mount, up, axle, reach, filter, minMass
         local hw = max(2, w.width * 0.25)
         best, bestDist, selected = sampleTreadRay(
             w, mount, up, forward, radialUp, reach, filter, minMass, wallPoint, wallNormal, rays,
-            mount, 0, true, cfg.useHullTrace and Vector(hw, hw, 1) or nil, best, bestDist, selected
+            mount, 0, true, cfg.useHullTrace and Vector(hw, hw, 1) or nil, best, bestDist, selected, cfg
         )
     else
         local pts = SimcadeSuspension.getTreadPoints(cfg)
@@ -432,7 +452,7 @@ function SimcadeSuspension.traceTread(w, mount, up, axle, reach, filter, minMass
             local startPos = Vector(mx + tx - ux * height, my + ty - uy * height, mz + tz - uz * height)
             best, bestDist, selected = sampleTreadRay(
                 w, mount, up, forward, radialUp, reach, filter, minMass, wallPoint, wallNormal, rays,
-                startPos, r + height, pt[4], nil, best, bestDist, selected
+                startPos, r + height, pt[4], nil, best, bestDist, selected, cfg
             )
         end
 
@@ -494,7 +514,7 @@ function SimcadeSuspension.traceTread(w, mount, up, axle, reach, filter, minMass
                         local startPos = Vector(mx + treadDx[bestPlaneIdx], my + treadDy[bestPlaneIdx], mz + treadDz[bestPlaneIdx])
                         best, bestDist, selected = sampleTreadRay(
                             w, mount, up, forward, radialUp, reach, filter, minMass, wallPoint, wallNormal, rays,
-                            startPos, treadCorr[bestPlaneIdx], pts[bestPlaneIdx][4], nil, best, bestDist, selected
+                            startPos, treadCorr[bestPlaneIdx], pts[bestPlaneIdx][4], nil, best, bestDist, selected, cfg
                         )
                         if best and not best.StartSolid then
                             hn = best.HitNormal
@@ -543,7 +563,7 @@ function SimcadeSuspension.traceTread(w, mount, up, axle, reach, filter, minMass
                             local startPos = Vector(mx + treadDx[i], my + treadDy[i], mz + treadDz[i])
                             best, bestDist, selected = sampleTreadRay(
                                 w, mount, up, forward, radialUp, reach, filter, minMass, wallPoint, wallNormal, rays,
-                                startPos, corr, pt[4], nil, best, bestDist, selected
+                                startPos, corr, pt[4], nil, best, bestDist, selected, cfg
                             )
                         end
                     end

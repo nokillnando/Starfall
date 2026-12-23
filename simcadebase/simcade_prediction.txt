@@ -642,7 +642,7 @@ function P.initClient(cfg)
                     offset = offset + localLeft * (mount.halfTrack * (math.cos(roll) - 1))
                 end
                 local origin = base:localToWorld(view.comLocal + offset)
-                local hit = trace.line(origin, origin - up * mount.length, {base, pod}, MASK.SOLID)
+                local hit = trace.line(origin, origin - up * mount.length, {base, pod}, MASK.SOLID, (COLLISION_GROUP and COLLISION_GROUP.PLAYER) or 5)
                 -- Props and other dynamic contacts need the server's filters.
                 if hit.Hit and not hit.HitWorld then
                     sample.wheels = nil

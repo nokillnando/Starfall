@@ -534,6 +534,8 @@ function SimcadeCore.init(CONFIG)
     local traceFilter = {}
     local filterSeen = {}
     local traceMinMass = 0
+    local traceIgnoreMoveable = false
+    local TRACE_COLGROUP = (COLLISION_GROUP and COLLISION_GROUP.PLAYER) or 5
     local filterCache = { wall = {}, tread = {}, dirty = false, calls = 0 }
     local function traceFilterFn(ent)
         filterCache.calls = filterCache.calls + 1
@@ -543,12 +545,17 @@ function SimcadeCore.init(CONFIG)
             filterSeen[ent] = true
             return false
         end
-        local cache = traceMinMass > 0 and filterCache.tread or filterCache.wall
+        local cache = traceIgnoreMoveable and filterCache.wall or filterCache.tread
         local cached = cache[ent]
         if cached ~= nil then return cached end
         local allow = true
-        if ent.isPlayer and ent:isPlayer() then
+        if (ent.isPlayer and ent:isPlayer()) or (ent.isSolid and not ent:isSolid()) then
             allow = false
+        elseif traceIgnoreMoveable then
+            local phys = ent.getPhysicsObject and ent:getPhysicsObject()
+            if isValid(phys) and (not phys.isMoveable or phys:isMoveable()) then
+                allow = false
+            end
         elseif traceMinMass > 0 then
             local phys = ent.getPhysicsObject and ent:getPhysicsObject()
             if isValid(phys) and (not phys.isMoveable or phys:isMoveable()) and phys:getMass() < traceMinMass then
@@ -1906,6 +1913,7 @@ function SimcadeCore.init(CONFIG)
                 local qw0 = profOn and quotaUsed() or 0
                 local tc0 = profOn and SimcadeSuspension._traceCount or 0
                 traceMinMass = 0
+                traceIgnoreMoveable = (SUSPENSION_CFG.ignoreMoveableWall ~= false)
                 wallPoint, wallNormal = SimcadeSuspension.traceWheelWall(w, mountPos, driverUp, axle,
                     Phys, dt, physMass, SUSPENSION_CFG, traceFilterFn)
                 if profOn then
@@ -1921,6 +1929,7 @@ function SimcadeCore.init(CONFIG)
             local qt0 = profOn and quotaUsed() or 0
             local tct0 = profOn and SimcadeSuspension._traceCount or 0
             traceMinMass = treadMinMass
+            traceIgnoreMoveable = (SUSPENSION_CFG.ignoreMoveableTread == true)
             local tr, hitDist, rays = SimcadeSuspension.traceTread(w, mountPos, driverUp, axle,
                 maxRayDist, traceFilterFn, treadMinMass, SUSPENSION_CFG, ctrlState._netCfg.debugRaysEnabled
                     and (nowTick >= ctrlState._nextWheelDebugNetTime or ctrlState._forceWheelDebug or resetWheelDebug)
@@ -1943,7 +1952,7 @@ function SimcadeCore.init(CONFIG)
             if tr then
                 if tr.StartSolid then
                     local liftZ = radius * 2.0 + 4
-                    local rec = trace.line(mountPos + Vector(0, 0, liftZ), mountPos - Vector(0, 0, radius), traceFilterFn, MASK.SOLID)
+                    local rec = trace.line(mountPos + Vector(0, 0, liftZ), mountPos - Vector(0, 0, radius), traceFilterFn, MASK.SOLID, TRACE_COLGROUP)
                     if rec and rec.Hit and not rec.StartSolid and rec.HitNormal.z > 0.55 and (rec.HitPos.z - mountPos.z) <= radius * 1.75 then
                         if rec.HitNormal:dot(driverUp) > 0.25 then
                             hitNorm = rec.HitNormal
@@ -2037,6 +2046,7 @@ function SimcadeCore.init(CONFIG)
                         local qc0 = profOn and quotaUsed() or 0
                         local tcc0 = profOn and SimcadeSuspension._traceCount or 0
                         traceMinMass = treadMinMass
+                        traceIgnoreMoveable = (SUSPENSION_CFG.ignoreMoveableWall ~= false)
                         SimcadeSuspension.applyCurbBlock(Phys, w, driverUp, w.curbAxle, dt, physMass, numWheels, gravity, SUSPENSION_CFG, traceFilterFn)
                         if profOn then
                             prof._tCurbTick = prof._tCurbTick + (quotaUsed() - qc0)

@@ -946,6 +946,10 @@ CONFIG.SUSPENSION_CFG.treadRayCount        = 6     -- Number of curved-tread ray
                                                    -- 9 = default 3x3 curved tread, 15 = 5x3 high-res, 25 = 5x5 ultra-res.
                                                    -- Flat open roads use a 2-trace broadphase fast-path; full ray count only runs on curbs, slopes, or with DEBUG_CFG.suspensionRays.
 CONFIG.SUSPENSION_CFG.useHullTrace         = false -- Enable to override tread sampling with the legacy square hull
+CONFIG.SUSPENSION_CFG.ignoreMoveableWall   = true  -- Ignore unfrozen/moveable props (other cars) in wheel-wall & curb probes so side-by-side hits don't spin/flip you
+CONFIG.SUSPENSION_CFG.ignoreMoveableTread  = false -- Keep false to allow driving onto moveable flatbeds/planes/ramps; true ignores moveable props on tread rays too
+CONFIG.SUSPENSION_CFG.moveableTreadMinUpDot = 0.70 -- Min surface up-alignment (cos angle; 0.70 ≈ 45°) for a moveable prop to support a tire
+CONFIG.SUSPENSION_CFG.moveableMaxStepRatio  = 0.45 -- Max sudden upward step (fraction of wheel radius) onto a new moveable prop before rejecting it as a collision launch
 CONFIG.SUSPENSION_CFG.curbTripEnabled      = true  -- Extra curb resistance and jolt. Wheel-wall contact also works with this disabled.
 CONFIG.SUSPENSION_CFG.curbClimbRatio       = 0.42  -- Fraction of wheel radius a tire can climb before catching
 CONFIG.SUSPENSION_CFG.curbMinHeight        = 1.75  -- Minimum rise in Source units for a curb jolt. The larger of this and radius * curbClimbRatio applies.
